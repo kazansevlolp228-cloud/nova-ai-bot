@@ -32,6 +32,19 @@ if (
     )
 
 MODEL_IS_LOCAL = _is_loopback
+MODEL_HOST = _parsed_model_url.hostname
+RUNNING_ON_BOTHOST = all(os.getenv(name) for name in ("BOT_ID", "USER_ID", "TEMPLATE"))
+
+
+def model_connection_message():
+    if MODEL_IS_LOCAL and RUNNING_ON_BOTHOST:
+        return ("Бот на Bothost пытается обратиться к модели внутри контейнера. "
+                "Проверь NOVA_MODEL_API_URL в настройках бота и примени изменения.")
+    if MODEL_IS_LOCAL:
+        return f"Не удалось подключиться к локальной модели {MODEL_NAME}. Проверь, запущен ли её сервер."
+    return f"Не удалось установить соединение с {MODEL_HOST}. Попробуй ещё раз через минуту."
+
+
 MODEL_API_HEADERS = (
     {"Authorization": f"Bearer {MODEL_API_KEY}"}
     if MODEL_API_KEY

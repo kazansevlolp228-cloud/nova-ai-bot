@@ -1,5 +1,6 @@
 import httpx
 import re
+import time
 
 from memory.database import (
     forget_fact,
@@ -21,6 +22,7 @@ from core.model_config import (
     MODEL_NAME,
     MODEL_TIMEOUT_SECONDS,
     SEND_PERSONAL_CONTEXT_TO_MODEL,
+    model_connection_message,
 )
 
 
@@ -268,17 +270,24 @@ class NovaAgent:
                     )
             messages.append({"role": "user", "content": text})
 
-            response = httpx.post(
-                self.api,
-                headers=MODEL_API_HEADERS,
-                json={
-                    "model": MODEL_NAME,
-                    "messages": messages,
-                    "temperature": 0.3,
-                    "max_tokens": 300,
-                },
-                timeout=httpx.Timeout(MODEL_TIMEOUT_SECONDS, connect=10.0),
-            )
+            for attempt in range(2):
+                try:
+                    response = httpx.post(
+                        self.api,
+                        headers=MODEL_API_HEADERS,
+                        json={
+                            "model": MODEL_NAME,
+                            "messages": messages,
+                            "temperature": 0.3,
+                            "max_tokens": 300,
+                        },
+                        timeout=httpx.Timeout(MODEL_TIMEOUT_SECONDS, connect=10.0),
+                    )
+                    break
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    if attempt:
+                        raise
+                    time.sleep(1)
 
             if response.status_code == 400 and "context" in response.text.lower() and len(messages) > 2:
                 response = httpx.post(
@@ -316,8 +325,8 @@ class NovaAgent:
 
             return answer
 
-        except httpx.ConnectError:
-            return "Не удалось подключиться к Qwen3. Проверь сервер."
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return model_connection_message()
 
         except httpx.TimeoutException:
             return "ИИ-модель отвечает слишком долго. Попробуй ещё раз."

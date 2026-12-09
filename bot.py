@@ -6,6 +6,7 @@ from collections import defaultdict, deque
 
 from aiogram import Bot, Dispatcher
 from aiogram import F
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.filters import CommandStart
 from aiogram.types import (
     Message,
@@ -619,7 +620,19 @@ async def main():
     print("       Система запущена")
     print("================================")
 
-    await dp.start_polling(bot)
+    delay = 2
+    try:
+        while True:
+            try:
+                await bot.me()
+                break
+            except TelegramNetworkError:
+                print(f"Telegram недоступен. Повтор подключения через {delay} с.", flush=True)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
+        await dp.start_polling(bot, close_bot_session=False)
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":
