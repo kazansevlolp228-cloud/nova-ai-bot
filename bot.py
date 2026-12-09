@@ -9,6 +9,7 @@ from aiogram import F
 from aiogram.filters import CommandStart
 from aiogram.types import (
     Message,
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -23,6 +24,7 @@ import json
 load_dotenv()
 
 from core.agent import NovaAgent
+from core.web_builder.delivery import build_attachment, site_request
 from core.model_config import MODEL_IS_LOCAL, MODEL_NAME, SEND_PERSONAL_CONTEXT_TO_MODEL
 from memory.database import clear_user_memory
 from tools.computer_control import action_from_text, execute_approved_action
@@ -119,9 +121,28 @@ def consume_model_request(user_id):
     return True
 
 
-async def answer_with_nova(message, prompt, user_id):
+async def answer_with_nova(message, prompt, user_id, *, from_app=False):
+    brief = site_request(prompt, from_app)
+    if brief is not None:
+        if not is_private_chat(message):
+            await message.answer("Создание сайта доступно в личном чате с NOVA.")
+            return
+        if not brief or len(brief) > 2500:
+            await message.answer("Укажи описание сайта до 2500 символов, например: /site портфолио фотографа.")
+            return
     if not consume_model_request(user_id):
         await message.answer("Слишком много запросов подряд. Подожди минуту и попробуй снова.")
+        return
+
+    if brief is not None:
+        await message.answer("Собираю сайт. Когда он будет готов, пришлю ZIP с файлами.")
+        async with MODEL_REQUEST_SEMAPHORE:
+            try:
+                data, caption = await asyncio.to_thread(build_attachment, brief)
+            except OSError:
+                await message.answer("Не удалось собрать архив сайта на сервере. Попробуй ещё раз.")
+                return
+        await message.answer_document(BufferedInputFile(data, filename="nova-site.zip"), caption=caption)
         return
 
     await message.answer("⚡ NOVA думает...")
@@ -533,7 +554,7 @@ async def handle_web_app_data(message: Message):
     if await offer_computer_action(message, prompt.strip(), message.from_user.id):
         return
 
-    await answer_with_nova(message, prompt.strip(), message.from_user.id)
+    await answer_with_nova(message, prompt.strip(), message.from_user.id, from_app=True)
 
 
 @dp.message()

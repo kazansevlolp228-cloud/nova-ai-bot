@@ -5,7 +5,7 @@ import time
 import httpx
 from pathlib import Path
 from core.web_builder.design_intelligence import NovaDesignIntelligence
-from core.model_config import MODEL_API_HEADERS, MODEL_API_URL, MODEL_NAME
+from core.model_config import MODEL_API_HEADERS, MODEL_API_URL, MODEL_IS_LOCAL, MODEL_NAME
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECTS = ROOT / "projects"
@@ -13,9 +13,10 @@ PROJECTS = ROOT / "projects"
 
 class NovaWebBuilder:
 
-    def __init__(self):
+    def __init__(self, projects=PROJECTS):
         self.api = MODEL_API_URL
-        PROJECTS.mkdir(parents=True, exist_ok=True)
+        self.projects = Path(projects)
+        self.projects.mkdir(parents=True, exist_ok=True)
         self.design_engine = NovaDesignIntelligence()
 
     def detect_site_type(self, prompt):
@@ -84,7 +85,7 @@ class NovaWebBuilder:
                         ],
                         "temperature": 0.3,
                         "max_tokens": max_tokens,
-                        "reasoning_effort": "none",
+                        **({"reasoning_effort": "none"} if MODEL_IS_LOCAL else {}),
                         "stream": False,
                     },
                     timeout=httpx.Timeout(360.0, connect=10.0)
@@ -196,7 +197,12 @@ class NovaWebBuilder:
 
         return html
 
-    def create_site(self, prompt):
+    def project_folder(self, prompt):
+        project_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:10]
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", prompt[:30].lower()).strip("-") or "nova-site"
+        return self.projects / f"{slug}-{project_hash}"
+
+    def create_site(self, prompt, *, return_folder=False):
         prompt = prompt.strip()
 
         if not prompt:
@@ -208,17 +214,7 @@ class NovaWebBuilder:
         site_type, structure = self.detect_site_type(prompt)
         design_brief = self.design_engine.create_brief(site_type, prompt)
 
-        project_hash = hashlib.sha256(
-            prompt.encode("utf-8")
-        ).hexdigest()[:10]
-
-        slug = re.sub(
-            r"[^a-zA-Z0-9_-]+",
-            "-",
-            prompt[:30].lower()
-        ).strip("-") or "nova-site"
-
-        folder = PROJECTS / f"{slug}-{project_hash}"
+        folder = self.project_folder(prompt)
         folder.mkdir(parents=True, exist_ok=True)
 
         state_path = folder / "nova_state.json"
@@ -461,6 +457,8 @@ HTML сайта:
             report_path = folder / "quality_report.json"
             print(f"NOVA: Отчёт сохранён: {report_path}")
 
+            if return_folder:
+                return folder
             return (
                 "NOVA MULTI-FILE BUILDER + RESUME ENGINE\n\n"
                 f"Тип сайта: {site_type}\n"
