@@ -1,0 +1,605 @@
+import asyncio
+import os
+import secrets
+import time
+from collections import defaultdict, deque
+
+from aiogram import Bot, Dispatcher
+from aiogram import F
+from aiogram.filters import CommandStart
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    WebAppInfo,
+)
+from dotenv import load_dotenv
+from urllib.parse import urlparse
+import json
+
+load_dotenv()
+
+from core.agent import NovaAgent
+from core.model_config import MODEL_IS_LOCAL, MODEL_NAME, SEND_PERSONAL_CONTEXT_TO_MODEL
+from memory.database import clear_user_memory
+from tools.computer_control import action_from_text, execute_approved_action
+from tools.workspace_files import create_workspace_text_file, find_project_files, parse_note_request
+
+TOKEN = os.getenv("BOT_TOKEN")
+ALLOWED_USER_IDS = frozenset(
+    int(value.strip())
+    for value in os.getenv("NOVA_ALLOWED_USER_IDS", "").split(",")
+    if value.strip().isdigit()
+)
+MINI_APP_URL = os.getenv("NOVA_MINI_APP_URL", "").strip()
+parsed_mini_app_url = urlparse(MINI_APP_URL)
+if parsed_mini_app_url.scheme != "https" or not parsed_mini_app_url.netloc:
+    MINI_APP_URL = ""
+
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN не найден в .env")
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+nova = NovaAgent()
+PENDING_PC_ACTIONS = {}
+PENDING_MEMORY_CLEAR = {}
+PENDING_WORKSPACE_FILES = {}
+PC_CONFIRM_TTL_SECONDS = 90
+MODEL_REQUESTS_PER_MINUTE = 12
+MODEL_REQUEST_WINDOW_SECONDS = 60
+MODEL_REQUEST_TIMES = defaultdict(deque)
+MODEL_REQUEST_SEMAPHORE = asyncio.Semaphore(2)
+
+
+def main_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="🧠 Память",
+                callback_data="memory"
+            ),
+            InlineKeyboardButton(
+                text="⚙️ Настройки",
+                callback_data="settings"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="ℹ️ Помощь",
+                callback_data="help"
+            ),
+            InlineKeyboardButton(
+                text="🎭 Стикеры NOVA",
+                url="https://t.me/addstickers/NOVAAIMotion"
+            )
+        ],
+        [InlineKeyboardButton(text="💻 Управление ПК", callback_data="computer_help")]
+    ])
+
+
+def mini_app_keyboard():
+    if not MINI_APP_URL:
+        return None
+
+    return ReplyKeyboardMarkup(
+        keyboard=[[
+            KeyboardButton(
+                text="✨ Открыть NOVA Mini App",
+                web_app=WebAppInfo(url=MINI_APP_URL),
+            )
+        ]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def is_allowed(user_id):
+    return user_id is not None and user_id in ALLOWED_USER_IDS
+
+
+def is_private_chat(message):
+    return bool(message and message.chat and message.chat.type == "private")
+
+
+def consume_model_request(user_id):
+    """Apply a small per-user cap to protect the bot and API quota from loops."""
+    if user_id is None:
+        return False
+    now = time.monotonic()
+    history = MODEL_REQUEST_TIMES[user_id]
+    while history and now - history[0] >= MODEL_REQUEST_WINDOW_SECONDS:
+        history.popleft()
+    if len(history) >= MODEL_REQUESTS_PER_MINUTE:
+        return False
+    history.append(now)
+    return True
+
+
+async def answer_with_nova(message, prompt, user_id):
+    if not consume_model_request(user_id):
+        await message.answer("Слишком много запросов подряд. Подожди минуту и попробуй снова.")
+        return
+
+    await message.answer("⚡ NOVA думает...")
+    memory_owner_id = user_id if is_private_chat(message) else None
+    async with MODEL_REQUEST_SEMAPHORE:
+        response = await asyncio.to_thread(nova.think, prompt, memory_owner_id)
+    await message.answer(response, reply_markup=main_menu())
+
+
+def computer_confirmation_keyboard(token):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Разрешить один раз", callback_data=f"pc:yes:{token}"),
+            InlineKeyboardButton(text="Отмена", callback_data=f"pc:no:{token}"),
+        ]
+    ])
+
+
+def memory_clear_keyboard(token):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Удалить мою память", callback_data=f"mem:yes:{token}"),
+            InlineKeyboardButton(text="Отмена", callback_data=f"mem:no:{token}"),
+        ]
+    ])
+
+
+def workspace_file_keyboard(token):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Создать этот файл", callback_data=f"file:yes:{token}"),
+            InlineKeyboardButton(text="Отмена", callback_data=f"file:no:{token}"),
+        ]
+    ])
+
+
+async def offer_memory_clear(message, text, user_id):
+    normalized = " ".join(text.strip().lower().split()).rstrip(".!?")
+    clear_commands = {"удали мою историю", "очисти историю", "удали всю мою память"}
+    if normalized not in clear_commands:
+        return False
+
+    if not is_private_chat(message):
+        await message.answer("Личная память управляется только в личном чате с NOVA.")
+        return True
+
+    now = time.monotonic()
+    for token, pending in list(PENDING_MEMORY_CLEAR.items()):
+        if pending["expires_at"] <= now:
+            PENDING_MEMORY_CLEAR.pop(token, None)
+    token = secrets.token_urlsafe(8)
+    PENDING_MEMORY_CLEAR[token] = {"user_id": user_id, "expires_at": now + PC_CONFIRM_TTL_SECONDS}
+    await message.answer(
+        "Подтверди удаление личных заметок и сохранённой истории диалога NOVA. "
+        "Действие затронет только память твоего Telegram-аккаунта на этом компьютере.",
+        reply_markup=memory_clear_keyboard(token),
+    )
+    return True
+
+
+async def offer_workspace_file(message, text, user_id):
+    if not text.strip().lower().startswith("создай заметку"):
+        return False
+
+    if not is_private_chat(message):
+        await message.answer("Создание файлов NOVA доступно только в личном чате.")
+        return True
+
+    request = parse_note_request(text)
+    if request is None:
+        await message.answer("Формат: создай заметку имя.txt: текст заметки")
+        return True
+    if "error" in request:
+        await message.answer(request["error"])
+        return True
+
+    now = time.monotonic()
+    for token, pending in list(PENDING_WORKSPACE_FILES.items()):
+        if pending["expires_at"] <= now:
+            PENDING_WORKSPACE_FILES.pop(token, None)
+    if len(PENDING_WORKSPACE_FILES) >= 20:
+        await message.answer("Слишком много ожидающих подтверждений. Подожди немного и попробуй снова.")
+        return True
+
+    token = secrets.token_urlsafe(8)
+    PENDING_WORKSPACE_FILES[token] = {
+        "user_id": user_id,
+        "filename": request["filename"],
+        "content": request["content"],
+        "expires_at": now + PC_CONFIRM_TTL_SECONDS,
+    }
+    await message.answer(
+        "Подтверди создание нового текстового файла в папке NOVA.\n"
+        f"Файл: {request['filename']}\n\n"
+        f"Содержимое:\n{request['content']}\n\n"
+        "Будет создан только новый .txt файл. Существующие файлы не перезаписываются.",
+        reply_markup=workspace_file_keyboard(token),
+    )
+    return True
+
+
+async def offer_project_search(message, text):
+    trigger = "найди файл проекта"
+    normalized = " ".join(text.strip().lower().split())
+    if normalized != trigger and not normalized.startswith(trigger + " "):
+        return False
+
+    if not is_private_chat(message):
+        await message.answer("Поиск файлов NOVA доступен только в личном чате.")
+        return True
+
+    if os.name != "nt":
+        await message.answer(
+            "Эта копия NOVA работает на сервере и не видит файлы твоего домашнего компьютера. "
+            "Поиск доступен только в локальной Windows-копии NOVA."
+        )
+        return True
+
+    query = text.strip()[len(trigger):].strip()
+    if not query:
+        await message.answer("Напиши часть имени файла. Я ищу только названия в папке проектов NOVA.")
+        return True
+    try:
+        matches = await asyncio.to_thread(find_project_files, query)
+    except ValueError as error:
+        await message.answer(str(error))
+        return True
+
+    if not matches:
+        await message.answer("Совпадений по именам файлов в проектах NOVA не найдено.")
+    else:
+        await message.answer(
+            "Нашёл по именам файлов в проектах NOVA:\n" + "\n".join(f"• {path}" for path in matches)
+        )
+    return True
+
+
+async def offer_computer_action(message, text, user_id):
+    proposal = action_from_text(text)
+    if proposal is None:
+        return False
+
+    if not is_private_chat(message):
+        await message.answer("Управление компьютером доступно только в личном чате с NOVA.")
+        return True
+
+    if os.name != "nt":
+        await message.answer("Эта команда доступна, когда NOVA запущена на Windows-компьютере.")
+        return True
+
+    now = time.monotonic()
+    for token, pending in list(PENDING_PC_ACTIONS.items()):
+        if pending["expires_at"] <= now:
+            PENDING_PC_ACTIONS.pop(token, None)
+    for token, pending in list(PENDING_MEMORY_CLEAR.items()):
+        if pending["expires_at"] <= now:
+            PENDING_MEMORY_CLEAR.pop(token, None)
+
+    token = secrets.token_urlsafe(8)
+    if len(PENDING_PC_ACTIONS) >= 20:
+        await message.answer("Слишком много ожидающих подтверждений. Подожди немного и попробуй снова.")
+        return True
+    PENDING_PC_ACTIONS[token] = {
+        "user_id": user_id,
+        "action_key": proposal["key"],
+        "label": proposal["label"],
+        "expires_at": now + PC_CONFIRM_TTL_SECONDS,
+    }
+    await message.answer(
+        f"NOVA просит разрешение: {proposal['label']}.\n\n"
+        "Разрешение действует один раз и истечёт через 90 секунд. "
+        "Пока NOVA умеет только открывать Калькулятор, Блокнот, Проводник и Paint.",
+        reply_markup=computer_confirmation_keyboard(token),
+    )
+    return True
+
+
+@dp.message(CommandStart())
+async def start(message: Message):
+    if not is_allowed(message.from_user.id if message.from_user else None):
+        await message.answer("Доступ к NOVA пока не настроен для этого аккаунта.")
+        return
+
+    computer_note = (
+        "Некоторые приложения на этом Windows-компьютере могу открыть после твоего подтверждения."
+        if os.name == "nt"
+        else "На этом сервере доступ к твоему домашнему компьютеру не подключён."
+    )
+    await message.answer(
+        f"🤖 Привет! Я NOVA AI.\n\n"
+        f"Помогаю с идеями, планами и проектами. {computer_note}\n\n"
+        "Выбери нужный раздел:",
+        reply_markup=main_menu()
+    )
+
+    if MINI_APP_URL:
+        await message.answer(
+            "Открой Mini App кнопкой ниже. Отправленный запрос появится в этом чате.",
+            reply_markup=mini_app_keyboard(),
+        )
+    else:
+        await message.answer(
+            "Mini App собран. Для запуска укажи NOVA_MINI_APP_URL с публичным HTTPS-адресом."
+        )
+
+
+@dp.callback_query()
+async def menu_handler(callback: CallbackQuery):
+    if not is_allowed(callback.from_user.id):
+        await callback.answer("Доступ не разрешён.", show_alert=True)
+        return
+
+    action = callback.data
+
+    if action and action.startswith("mem:"):
+        parts = action.split(":", 2)
+        pending = PENDING_MEMORY_CLEAR.get(parts[2]) if len(parts) == 3 else None
+        if len(parts) != 3 or parts[1] not in {"yes", "no"}:
+            await callback.answer("Запрос не распознан.", show_alert=True)
+            return
+        if not callback.message or not is_private_chat(callback.message):
+            await callback.answer("Подтверждения памяти доступны только в личном чате.", show_alert=True)
+            return
+        if not pending or pending["user_id"] != callback.from_user.id:
+            await callback.answer("Запрос устарел или принадлежит другому аккаунту.", show_alert=True)
+            return
+        if pending["expires_at"] <= time.monotonic():
+            PENDING_MEMORY_CLEAR.pop(parts[2], None)
+            await callback.answer("Время подтверждения истекло.", show_alert=True)
+            return
+        PENDING_MEMORY_CLEAR.pop(parts[2], None)
+        if parts[1] == "no":
+            await callback.answer("Отменено.")
+            if callback.message:
+                await callback.message.answer("Память оставлена без изменений.")
+            return
+        await callback.answer("Удаляю личные данные…")
+        await asyncio.to_thread(clear_user_memory, callback.from_user.id)
+        if callback.message:
+            await callback.message.answer("Твои заметки и история диалога удалены.", reply_markup=main_menu())
+        return
+
+    if action and action.startswith("file:"):
+        parts = action.split(":", 2)
+        if len(parts) != 3 or parts[1] not in {"yes", "no"}:
+            await callback.answer("Запрос не распознан.", show_alert=True)
+            return
+        if not callback.message or not is_private_chat(callback.message):
+            await callback.answer("Подтверждение доступно только в личном чате.", show_alert=True)
+            return
+        pending = PENDING_WORKSPACE_FILES.get(parts[2])
+        if not pending or pending["user_id"] != callback.from_user.id:
+            await callback.answer("Запрос устарел или принадлежит другому аккаунту.", show_alert=True)
+            return
+        if pending["expires_at"] <= time.monotonic():
+            PENDING_WORKSPACE_FILES.pop(parts[2], None)
+            await callback.answer("Время подтверждения истекло.", show_alert=True)
+            return
+
+        PENDING_WORKSPACE_FILES.pop(parts[2], None)
+        if parts[1] == "no":
+            await callback.answer("Отменено.")
+            await callback.message.answer("Файл не создан.")
+            return
+
+        await callback.answer("Создаю подтверждённый файл…")
+        result = await asyncio.to_thread(
+            create_workspace_text_file,
+            pending["filename"],
+            pending["content"],
+        )
+        await callback.message.answer(result, reply_markup=main_menu())
+        return
+
+    if action and action.startswith("pc:"):
+        parts = action.split(":", 2)
+        if len(parts) != 3 or parts[1] not in {"yes", "no"}:
+            await callback.answer("Запрос не распознан.", show_alert=True)
+            return
+
+        if not callback.message or not is_private_chat(callback.message):
+            await callback.answer("Подтверждение доступно только в личном чате.", show_alert=True)
+            return
+
+        pending = PENDING_PC_ACTIONS.get(parts[2])
+        if not pending or pending["user_id"] != callback.from_user.id:
+            await callback.answer("Запрос устарел или принадлежит другому аккаунту.", show_alert=True)
+            return
+        if pending["expires_at"] <= time.monotonic():
+            PENDING_PC_ACTIONS.pop(parts[2], None)
+            await callback.answer("Время подтверждения истекло.", show_alert=True)
+            return
+
+        PENDING_PC_ACTIONS.pop(parts[2], None)
+        if parts[1] == "no":
+            await callback.answer("Отменено.")
+            if callback.message:
+                await callback.message.answer("Действие отменено. На компьютере ничего не запускалось.")
+            return
+
+        await callback.answer("Запускаю разрешённое приложение…")
+        result = await asyncio.to_thread(execute_approved_action, pending["action_key"])
+        if callback.message:
+            await callback.message.answer(result, reply_markup=main_menu())
+        return
+
+    if action == "memory":
+        if not callback.message or not is_private_chat(callback.message):
+            await callback.answer("Личная память открывается только в личном чате.", show_alert=True)
+            return
+        response = await asyncio.to_thread(
+            nova.think,
+            "память",
+            callback.from_user.id,
+        )
+
+    elif action == "settings":
+        response = (
+            "⚙️ Настройки NOVA AI\n\n"
+            f"Модель: {MODEL_NAME}\n"
+            f"Подключение: {'локально на этом ПК' if MODEL_IS_LOCAL else 'внешний API'}\n"
+            f"Личные заметки и история модели: "
+            f"{'передаются модели' if SEND_PERSONAL_CONTEXT_TO_MODEL and not MODEL_IS_LOCAL else 'не передаются внешней модели' if not MODEL_IS_LOCAL else 'обрабатываются локально'}\n"
+            "Память: личные заметки SQLite\n"
+            "История диалога: выключена по умолчанию\n"
+            "Лимит: не более 12 запросов к модели в минуту"
+        )
+
+    elif action == "help":
+        response = (
+            "ℹ️ Команды NOVA AI\n\n"
+            "/start — главное меню\n"
+            "память — показать сохранённые факты\n"
+            "запомни ... — сохранить личную заметку\n"
+            "включи историю — сохранять последние сообщения для контекста\n"
+            "выключи историю — прекратить сохранение диалога\n"
+            "забудь <точный текст> — удалить заметку\n"
+            "удали мою историю — запросить удаление заметок и истории\n"
+            "план <задача> — разбить цель на шаги\n"
+            "добавь задачу <название> / мои задачи / выполни задачу <номер>\n"
+            "помощь — список команд\n\n"
+            "Просто напиши мне сообщение, чтобы начать общение."
+        )
+
+    elif action == "computer_help":
+        response = (
+            "💻 Управление компьютером\n\n"
+            + (
+                "Бот работает не на Windows-компьютере, поэтому локальные приложения и файлы недоступны. "
+                "Защищённый мост к домашнему ПК пока не подключён.\n\n"
+                if os.name != "nt"
+                else ""
+            )
+            + "Сейчас доступны команды открытия приложений:\n"
+            "• открой калькулятор\n• открой блокнот\n• открой проводник\n• открой Paint\n\n"
+            "Также можно попросить создать текстовую заметку: «создай заметку план.txt: текст». "
+            "Перед созданием NOVA покажет имя и всё содержимое файла; существующие файлы не перезаписываются.\n\n"
+            "Поиск «найди файл проекта <имя>» проверяет только названия файлов в папке проектов NOVA.\n\n"
+            "Перед каждым запуском NOVA покажет запрос подтверждения. "
+            "Без твоего нажатия ничего не откроется."
+        )
+
+    else:
+        await callback.answer()
+        return
+
+    await callback.answer()
+    await callback.message.answer(
+        response,
+        reply_markup=main_menu()
+    )
+
+
+@dp.message(F.web_app_data)
+async def handle_web_app_data(message: Message):
+    if not is_allowed(message.from_user.id if message.from_user else None):
+        await message.answer("Доступ к NOVA не разрешён.")
+        return
+
+    raw_data = message.web_app_data.data
+    if len(raw_data.encode("utf-8")) > 4096:
+        await message.answer("Запрос слишком длинный. Сократи его и попробуй снова.")
+        return
+
+    try:
+        payload = json.loads(raw_data)
+    except (json.JSONDecodeError, TypeError):
+        await message.answer("Не удалось прочитать запрос из Mini App.")
+        return
+
+    if not isinstance(payload, dict) or payload.get("version") != 1 or payload.get("action") != "ask":
+        await message.answer("Формат запроса Mini App не поддерживается.")
+        return
+
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 2000:
+        await message.answer("Запрос должен содержать от 1 до 2000 символов.")
+        return
+
+    if await offer_memory_clear(message, prompt.strip(), message.from_user.id):
+        return
+
+    if await offer_project_search(message, prompt.strip()):
+        return
+
+    if await offer_workspace_file(message, prompt.strip(), message.from_user.id):
+        return
+
+    if await offer_computer_action(message, prompt.strip(), message.from_user.id):
+        return
+
+    await answer_with_nova(message, prompt.strip(), message.from_user.id)
+
+
+@dp.message()
+async def handle_message(message: Message):
+    if not is_allowed(message.from_user.id if message.from_user else None):
+        await message.answer("Доступ к NOVA не разрешён.")
+        return
+
+    if not message.text:
+        await message.answer("Пока я принимаю только текст.")
+        return
+
+    text = message.text.strip().lower()
+
+    if await offer_memory_clear(message, message.text.strip(), message.from_user.id):
+        return
+
+    if await offer_project_search(message, message.text.strip()):
+        return
+
+    if await offer_workspace_file(message, message.text.strip(), message.from_user.id):
+        return
+
+    if await offer_computer_action(message, message.text.strip(), message.from_user.id):
+        return
+
+    if text == "помощь":
+        response = (
+            "ℹ️ Команды NOVA AI\n\n"
+            "/start — главное меню\n"
+            "память — показать сохранённые факты\n"
+            "запомни ... — сохранить личную заметку\n"
+            "включи историю / выключи историю — управление контекстом диалогов\n"
+            "забудь <точный текст> — удалить заметку\n"
+            "управление компьютером — доступные действия и подтверждение"
+        )
+    elif text in ("компьютер", "управление компьютером"):
+        response = (
+            "💻 Сейчас доступны только Калькулятор, Блокнот, Проводник и Paint. "
+            "Напиши «открой калькулятор» или другое приложение из списка; "
+            "перед запуском я попрошу одноразовое подтверждение."
+        )
+    else:
+        await answer_with_nova(
+            message,
+            message.text,
+            message.from_user.id,
+        )
+        return
+
+    await message.answer(response, reply_markup=main_menu())
+
+
+async def main():
+    if not ALLOWED_USER_IDS:
+        raise RuntimeError(
+            "NOVA_ALLOWED_USER_IDS не настроен. Бот остановлен в безопасном режиме."
+        )
+
+    print("================================")
+    print("       NOVA AI TELEGRAM")
+    print("       Система запущена")
+    print("================================")
+
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

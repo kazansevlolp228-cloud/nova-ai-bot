@@ -1,0 +1,2 @@
+# Runtime dependencies for the Telegram bot and its model/search clients.
+-r requirements-bot.txt

@@ -1,0 +1,22 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+nova_bridge/.token
+
+# Local runtime and model data
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+models/
+data/*.db
+data/*.db-*
+data/*.sqlite*
+
+# Backups are retained locally and should not be pushed to a remote repository
+backups/
+*.backup
+*.backup[0-9]*
+*.bak
