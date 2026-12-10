@@ -15,6 +15,7 @@ from memory.database import (
 from tools.search import search_web, read_page
 from core.planner.planner import NovaPlanner
 from core.tasks.manager import NovaTaskManager
+from core.model_usage import record_model_usage
 from core.model_config import (
     MODEL_API_HEADERS,
     MODEL_API_URL,
@@ -315,6 +316,7 @@ class NovaAgent:
 
             response.raise_for_status()
             payload = response.json()
+            record_model_usage(payload.get("usage"), MODEL_NAME)
             answer = payload["choices"][0]["message"]["content"]
             if not isinstance(answer, str) or not answer.strip():
                 return "Модель вернула пустой ответ. Попробуй сформулировать запрос иначе."

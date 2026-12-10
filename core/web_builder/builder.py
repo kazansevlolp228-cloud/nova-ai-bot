@@ -5,6 +5,7 @@ import time
 import httpx
 from pathlib import Path
 from core.web_builder.design_intelligence import NovaDesignIntelligence
+from core.model_usage import record_model_usage
 from core.model_config import MODEL_API_HEADERS, MODEL_API_URL, MODEL_IS_LOCAL, MODEL_NAME, model_connection_message
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -98,6 +99,7 @@ class NovaWebBuilder:
 
                 response.raise_for_status()
                 data = response.json()
+                record_model_usage(data.get("usage"), MODEL_NAME)
                 message = data["choices"][0]["message"]
                 answer = (message.get("content") or "").strip()
 

@@ -28,6 +28,7 @@ from core.agent import NovaAgent
 from core.web_builder.delivery import build_attachment, site_request
 from core.web_builder.builder import NovaWebBuilder
 from core.web_builder.preview import render_design_preview
+from core.model_usage import get_usage_summary, reset_usage_owner, set_usage_owner
 from core.model_config import MODEL_IS_LOCAL, MODEL_NAME, SEND_PERSONAL_CONTEXT_TO_MODEL
 from memory.database import clear_user_memory
 from tools.computer_control import action_from_text, execute_approved_action
@@ -85,6 +86,7 @@ def main_menu():
                 url="https://t.me/addstickers/NOVAAIMotion"
             )
         ],
+        [InlineKeyboardButton(text="📊 Лимиты и токены", callback_data="limits")],
         [InlineKeyboardButton(text="💻 Управление ПК", callback_data="computer_help")]
     ])
 
@@ -179,9 +181,44 @@ async def answer_with_nova(message, prompt, user_id, *, from_app=False):
 
     await message.answer("⚡ NOVA думает...")
     memory_owner_id = user_id if is_private_chat(message) else None
-    async with MODEL_REQUEST_SEMAPHORE:
-        response = await asyncio.to_thread(nova.think, prompt, memory_owner_id)
+    usage_token = set_usage_owner(user_id)
+    try:
+        async with MODEL_REQUEST_SEMAPHORE:
+            response = await asyncio.to_thread(nova.think, prompt, memory_owner_id)
+    finally:
+        reset_usage_owner(usage_token)
     await message.answer(response, reply_markup=main_menu())
+
+
+def format_usage_report(user_id):
+    now = time.monotonic()
+    requests = MODEL_REQUEST_TIMES[user_id]
+    while requests and now - requests[0] >= MODEL_REQUEST_WINDOW_SECONDS:
+        requests.popleft()
+    counted, input_tokens, output_tokens = get_usage_summary(user_id)
+    lines = [
+        "📊 Лимиты NOVA",
+        "",
+        f"Запросы к ИИ: {len(requests)} из {MODEL_REQUESTS_PER_MINUTE} за текущую минуту.",
+        "Ограничение обновляется в скользящем окне 60 секунд.",
+        "",
+    ]
+    if counted:
+        lines.append(
+            "Токены за последние 24 часа по данным API: "
+            f"входящие {input_tokens:,}, исходящие {output_tokens:,}; "
+            f"учтено ответов: {counted}.".replace(",", " ")
+        )
+    else:
+        lines.append(
+            "Точный расход токенов за последние 24 часа пока не получен: "
+            "API модели не прислал статистику usage."
+        )
+    lines.extend([
+        "",
+        "Остаток тарифной квоты провайдера боту не передаётся, поэтому он здесь не отображается.",
+    ])
+    return "\n".join(lines)
 
 
 def computer_confirmation_keyboard(token):
@@ -422,15 +459,19 @@ async def menu_handler(callback: CallbackQuery):
             return
         await callback.answer("Запускаю генерацию по согласованному макету…")
         status = await callback.message.answer("Создаю сайт по твоему промпту. Это может занять несколько минут…")
-        async with MODEL_REQUEST_SEMAPHORE:
-            try:
-                data, caption = await asyncio.to_thread(build_attachment, pending["prompt"])
-            except Exception as error:
-                print(f"NOVA SITE GENERATION ERROR: {error}", flush=True)
-                await status.edit_text(
-                    "ИИ не смог создать сайт. ZIP из шаблона не отправляю. Проверь доступность модели и попробуй снова."
-                )
-                return
+        usage_token = set_usage_owner(callback.from_user.id)
+        try:
+            async with MODEL_REQUEST_SEMAPHORE:
+                try:
+                    data, caption = await asyncio.to_thread(build_attachment, pending["prompt"])
+                except Exception as error:
+                    print(f"NOVA SITE GENERATION ERROR: {error}", flush=True)
+                    await status.edit_text(
+                        "ИИ не смог создать сайт. ZIP из шаблона не отправляю. Проверь доступность модели и попробуй снова."
+                    )
+                    return
+        finally:
+            reset_usage_owner(usage_token)
         await callback.message.answer_document(BufferedInputFile(data, filename="nova-site.zip"), caption=caption)
         await status.edit_text("Готово: сайт создан по согласованному запросу и отправлен ZIP-архивом.")
         return
@@ -528,7 +569,10 @@ async def menu_handler(callback: CallbackQuery):
             await callback.message.answer(result, reply_markup=main_menu())
         return
 
-    if action == "memory":
+    if action == "limits":
+        response = format_usage_report(callback.from_user.id)
+
+    elif action == "memory":
         if not callback.message or not is_private_chat(callback.message):
             await callback.answer("Личная память открывается только в личном чате.", show_alert=True)
             return
@@ -612,7 +656,15 @@ async def handle_web_app_data(message: Message):
         await message.answer("Не удалось прочитать запрос из Mini App.")
         return
 
-    if not isinstance(payload, dict) or payload.get("version") != 1 or payload.get("action") != "ask":
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        await message.answer("Формат запроса Mini App не поддерживается.")
+        return
+
+    if payload.get("action") == "limits":
+        await message.answer(format_usage_report(message.from_user.id), reply_markup=main_menu())
+        return
+
+    if payload.get("action") != "ask":
         await message.answer("Формат запроса Mini App не поддерживается.")
         return
 
@@ -647,6 +699,10 @@ async def handle_message(message: Message):
         return
 
     text = message.text.strip().lower()
+
+    if text in {"/limits", "лимиты", "лимиты nova"}:
+        await message.answer(format_usage_report(message.from_user.id), reply_markup=main_menu())
+        return
 
     if await offer_memory_clear(message, message.text.strip(), message.from_user.id):
         return
