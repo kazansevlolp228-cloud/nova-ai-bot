@@ -11,6 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from core.web_builder.builder import NovaWebBuilder
 from core.model_config import ZVENO_KEY_MISSING
 from core.web_builder.offline_brief import make_page
+from core.web_builder.hosted_page import SYSTEM, render_site
 from core.web_builder.themes import resolve_theme
 
 logger = logging.getLogger(__name__)
@@ -76,21 +77,16 @@ def _build_with_model(prompt):
     if ZVENO_KEY_MISSING:
         raise RuntimeError("ИИ-провайдер не настроен: сайт нельзя сгенерировать без модели.")
     archive = BytesIO()
+    brief, theme = _styled_brief(prompt)
     with TemporaryDirectory(prefix="nova-site-") as directory:
         builder = NovaWebBuilder(directory)
-        result = builder.create_site(prompt, return_folder=True)
-        if not isinstance(result, Path):
-            detail = str(result).strip() if result else "модель вернула пустой результат"
-            raise RuntimeError(f"Модель не создала файлы сайта: {detail[:280]}")
+        design = builder.ask_model(brief, 1500, system=SYSTEM, attempts=1, timeout_seconds=45.0)
+        result = render_site(design, directory, theme, brief=brief)
         with ZipFile(archive, "w", ZIP_DEFLATED) as package:
-            for name in ("index.html", "style.css", "script.js"):
-                path = result / name
-                if path.is_file():
-                    package.write(path, name)
-            if not (result / "index.html").is_file():
-                raise RuntimeError("Модель не создала index.html; архив не отправлен.")
-            caption = "Сайт создан по согласованному описанию. Распакуй архив и открой index.html."
-    return archive.getvalue(), caption
+            for name in ("index.html", "style.css"):
+                package.write(result / name, name)
+    return archive.getvalue(), "Сайт собран по твоему промпту. Распакуй ZIP и открой index.html."
+
 
 _STYLE_CLAUSE = re.compile(
     r"(?<![\w\[])стиль\s*:\s*(studio|editorial|minimal|dark|студийный|журнальный|"
@@ -98,7 +94,7 @@ _STYLE_CLAUSE = re.compile(
 )
 _FIELDS_WORTH_PUBLISHING = re.compile(
     r"\b(?:меню|каталог|товары|услуги|адрес|телефон|контакты|"
-    r"часы(?: работы)?|график(?: работы)?|описание|о нас|слоган|цены)\s*:\s*[^\s;.,]", re.I
+    r"часы(?: работы)?|график(?: работы)?|описание|о нас|слоган|цены|галерея|работы|проекты|кейсы|этапы)\s*:\s*[^\s;.,]", re.I
 )
 
 
@@ -120,7 +116,7 @@ def _styled_brief(prompt):
 def build_attachment(prompt):
     try:
         return _build_with_model(prompt)
-    except (RuntimeError, ValueError, httpx.HTTPError) as error:
+    except (RuntimeError, ValueError, TypeError, KeyError, IndexError, httpx.HTTPError) as error:
         logger.warning("NOVA site model path fell back: %s", type(error).__name__)
         brief, theme = _styled_brief(prompt)
         # A brief with no substantive fields is not a finished site.

@@ -64,10 +64,10 @@ class NovaWebBuilder:
             "Главная, информация о проекте, преимущества, основные разделы и контакты."
         )
 
-    def ask_model(self, prompt, max_tokens=700):
+    def ask_model(self, prompt, max_tokens=700, *, system=None, attempts=2, timeout_seconds=360.0):
         last_error = None
 
-        for attempt in range(2):
+        for attempt in range(attempts):
             try:
                 response = httpx.post(
                     self.api,
@@ -77,7 +77,7 @@ class NovaWebBuilder:
                         "messages": [
                             {
                                 "role": "system",
-                                "content": (
+                                "content": system or (
                                     "/no_think\n"
                                     "Ты профессиональный веб-разработчик NOVA. "
                                     "Возвращай только готовый код. "
@@ -93,7 +93,7 @@ class NovaWebBuilder:
                         **({"reasoning_effort": "none"} if MODEL_IS_LOCAL else {}),
                         "stream": False,
                     },
-                    timeout=httpx.Timeout(360.0, connect=10.0)
+                    timeout=httpx.Timeout(timeout_seconds, connect=10.0)
                 )
 
                 response.raise_for_status()
@@ -129,7 +129,7 @@ class NovaWebBuilder:
             except httpx.ConnectError as error:
                 last_error = error
 
-                if attempt == 0:
+                if attempt + 1 < attempts:
                     print(f"NOVA: Сервер временно недоступен: {error}. Повтор через 2 секунды...")
                     time.sleep(2)
                 else:
@@ -143,7 +143,7 @@ class NovaWebBuilder:
 
                 last_error = error
 
-                if attempt == 0:
+                if attempt + 1 < attempts:
                     print("NOVA: Серверная ошибка API. Повтор через 2 секунды...")
                     time.sleep(2)
                 else:

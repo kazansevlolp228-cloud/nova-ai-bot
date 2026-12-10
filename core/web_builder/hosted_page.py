@@ -5,15 +5,18 @@ from html import escape
 from pathlib import Path
 
 from core.web_builder.themes import DEFAULT_THEME, theme_css
+from core.web_builder.prompt_design import from_brief
+from core.web_builder.scene3d import SCENE_CSS, scene_markup
 
 SYSTEM = (
-    "Ты арт-директор одностраничного сайта и редактор. Сначала определи целевую аудиторию, "
-    "создай короткий небанальный первый экран и расположи разделы по важности для посетителя. "
-    "Верни только один объект JSON, "
-    "без Markdown, с ключами title, tagline, sections. sections — массив из 2–5 "
-    "объектов с полями heading, body (все значения строки). Создавай конкретный "
-    "контент на языке запроса, сохраняй заданные факты. Не выдумывай реальные "
-    "контакты, цены, отзывы или часы работы. Не пиши HTML. Держи JSON компактным."
+    "Ты арт-директор. Промпт пользователя определяет состав, порядок разделов, "
+    "первый экран, ограничения, тон и тексты сайта. Не заменяй эти указания стандартной структурой. "
+    "Верни только JSON: title (до 100 знаков), tagline (до 350), layout (split, gallery, menu, "
+    "editorial или timeline), sections — от 2 до 5 объектов heading (до 90), body (до 850). "
+    "Расположи разделы в запрошенном порядке. Для gallery первым идёт галерея или работы, "
+    "для menu — меню или каталог, для timeline — этапы. Пропускай явно запрещённые разделы. "
+    "Не добавляй фиктивные контакты, отзывы, цены, изображения или обещания. "
+    "Никакого HTML, CSS, JS или Markdown; только данные на языке запроса."
 )
 
 CSS = """
@@ -64,7 +67,7 @@ def _text(value, limit):
     return escape(value.strip())
 
 
-def render_site(answer, folder, theme=DEFAULT_THEME):
+def render_site(answer, folder, theme=DEFAULT_THEME, *, brief=""):
     data = json.loads(answer)
     if not isinstance(data, dict):
         raise ValueError("invalid site object")
@@ -73,6 +76,16 @@ def render_site(answer, folder, theme=DEFAULT_THEME):
     sections = data.get("sections")
     if not isinstance(sections, list) or not 2 <= len(sections) <= 5:
         raise ValueError("invalid site section count")
+    design = from_brief(brief, suggested=data.get("layout"))
+    # Select a real section for the first screen only when it exists.
+    pattern = {"gallery": ("галере", "работ", "проект", "кейс"), "menu": ("меню", "каталог", "товар", "цен")}.get(design.layout)
+    lead = next((i for i, part in enumerate(sections)
+                 if pattern and isinstance(part, dict) and isinstance(part.get("heading"), str)
+                 and any(x in part["heading"].casefold() for x in pattern)), None)
+    if lead is not None and (design.layout_explicit or not data.get("layout")):
+        sections = [sections[lead], *sections[:lead], *sections[lead + 1:]]
+        lead = 0
+    nav = lambda content: '<nav aria-label="Разделы">' + content + '</nav>' if design.navigation else ""
     items, links = [], []
     for i, section in enumerate(sections):
         if not isinstance(section, dict):
@@ -82,19 +95,71 @@ def render_site(answer, folder, theme=DEFAULT_THEME):
         links.append(f'<a href="#section-{i}">{heading}</a>')
         items.append(f'<section class="card" id="section-{i}"><span class="ordinal">{i+1:02d}</span>'
                      f'<h3>{heading}</h3><p>{body}</p></section>')
+    scene = scene_markup(design.scene)
+    visual = ('<div class="visual scene-anchor">' + scene + '</div>' if scene else "")
+    if not visual and design.layout == "split":
+        visual = ('<div class="visual" aria-hidden="true"><div class="orbit"></div>'
+                  '<div class="orbit"></div><div class="orbit"></div><div class="disc"></div>'
+                  '<div class="spark">✦</div></div>')
+    heroclass = "hero hero-left" if visual and design.scene_left else "hero"
+    if not visual:
+        heroclass += " hero-text"
+    shown = items[lead] if lead is not None else ""
+    remaining = "".join(item for i, item in enumerate(items) if i != lead)
+    if design.layout == "gallery":
+        lead_block = f'<div class="lead-cards" aria-label="Главный раздел">{shown}</div>' if shown else ""
+        hero = f'<section class="{heroclass} gallery-intro"><div><h1>{title}</h1><p>{tagline}</p></div>{visual}{lead_block}</section>'
+        block = f'<div class="content gallery-grid">{remaining}</div>'
+    elif design.layout == "menu":
+        lead_block = f'<div class="menu-board" aria-label="Главный раздел">{shown}</div>' if shown else ""
+        hero = f'<section class="{heroclass} menu-intro"><div><h1>{title}</h1><p>{tagline}</p></div>{visual}{lead_block}</section>'
+        block = f'<div class="content menu-details">{remaining}</div>'
+    elif design.layout == "timeline":
+        hero = f'<section class="{heroclass} timeline-intro"><div><h1>{title}</h1><p>{tagline}</p></div>{visual}</section>'
+        block = f'<div class="content timeline">{"".join(items)}</div>'
+    elif design.layout == "editorial":
+        hero = f'<section class="{heroclass} editorial-intro"><div><h1>{title}</h1><p>{tagline}</p></div>{visual}</section>'
+        block = f'<div class="content editorial-flow">{"".join(items)}</div>'
+    else:
+        visual_left, visual_right = (visual, "") if design.scene_left else ("", visual)
+        hero = (f'<section class="{heroclass}">{visual_left}<div><h1>{title}</h1><p>{tagline}</p>'
+                f'<a class="hero-cta" href="#section-0">Подробнее <span aria-hidden="true">↘</span></a>'
+                f'</div>{visual_right}</section>')
+        block = f'<div class="content"><div class="cards">{"".join(items)}</div></div>'
     page = f"""<!doctype html>
-<html lang="ru" data-theme="{escape(theme.layout)}"><head><meta charset="utf-8">
+<html lang="ru" data-theme="{escape(theme.layout)}" data-layout="{design.layout}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title><link rel="stylesheet" href="style.css">
-</head><body id="top"><header class="top"><strong class="brand">{title}</strong>
-<nav aria-label="Разделы">{''.join(links)}</nav></header>
-<main><section class="hero"><div><p class="kicker">Добро пожаловать</p><h1>{title}</h1><p>{tagline}</p>
-<a class="hero-cta" href="#section-0">Подробнее <span aria-hidden="true">↘</span></a></div>
-<div class="visual" aria-hidden="true"><div class="orbit"></div><div class="orbit"></div>
-<div class="orbit"></div><div class="disc"></div><div class="spark">✦</div></div></section>
-<div class="content"><h2 class="section-title">Информация</h2><div class="cards">{''.join(items)}</div></div>
-</main><footer class="foot"><strong>{title}</strong><a href="#top">Наверх ↑</a></footer></body></html>"""
+</head><body id="top"><header class="top"><strong class="brand">{title}</strong>{nav("".join(links))}</header>
+<main>{hero}{block}</main><footer class="foot"><strong>{title}</strong><a href="#top">Наверх ↑</a></footer></body></html>"""
     folder = Path(folder)
     (folder / "index.html").write_text(page, encoding="utf-8")
-    (folder / "style.css").write_text(theme_css(theme) + "\n" + CSS, encoding="utf-8")
+    (folder / "style.css").write_text(theme_css(theme) + "\n" + CSS + "\n" + LAYOUT_CSS + (SCENE_CSS if scene else ""), encoding="utf-8")
     return folder
+
+LAYOUT_CSS = """
+.hero-text{grid-template-columns:1fr}
+.hero h1{overflow-wrap:anywhere}
+.hero-left:not(.hero-text){grid-template-columns:.82fr 1.18fr}
+.hero-left:not(.hero-text) .scene-anchor{order:-1}
+.scene-anchor{display:grid;place-items:center;min-height:0;margin:0}
+.gallery-intro{background:transparent;color:var(--ink);border-radius:0;min-height:0;padding:clamp(2rem,7vw,5rem) 0}
+.lead-cards,.menu-board{grid-column:1/-1;margin-top:1.6rem}
+.gallery-intro h1{font-size:clamp(3.1rem,10vw,8rem);max-width:12ch}
+.lead-cards>.card{background:var(--hero);color:var(--on-hero);padding:clamp(1.6rem,6vw,4rem)}
+.lead-cards>.card .ordinal,.menu-board>.card .ordinal{color:inherit}
+.gallery-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr));gap:1rem}
+.menu-intro{min-height:0;padding-block:clamp(1.4rem,4vw,3rem)}
+.menu-intro h1{font-size:clamp(2.3rem,7vw,5.6rem)}
+.menu-board{color:var(--ink);background:var(--card);border-radius:var(--card-radius);overflow:hidden}
+.menu-board>.card{border:0;border-radius:0;padding:clamp(1.2rem,4vw,3rem)}
+.menu-board>.card p{font-size:clamp(1.08rem,2.4vw,1.58rem);line-height:1.75}
+.menu-details{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:1rem}
+.timeline-intro,.editorial-intro{min-height:0;background:transparent;color:var(--ink);border-radius:0;padding-inline:0;border-bottom:1px solid var(--ink)}
+.timeline{max-width:46rem;display:grid;gap:1.35rem}
+.timeline .card{border:0;border-inline-start:2px solid var(--green);border-radius:0;padding-inline:clamp(1.4rem,4vw,3rem);background:transparent}
+.editorial-flow{max-width:46rem}
+.editorial-flow .card{border:0;border-bottom:1px solid var(--ink);border-radius:0;padding-inline:0;background:transparent}
+.editorial-flow .ordinal{display:none}
+@media(max-width:680px){.hero-left:not(.hero-text){grid-template-columns:1fr}.hero-left:not(.hero-text) .scene-anchor{order:initial}.scene-anchor{aspect-ratio:1.7}.gallery-intro .scene-anchor,.menu-intro .scene-anchor{order:2}.lead-cards,.menu-board{margin-top:1.15rem}}
+"""

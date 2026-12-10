@@ -9,7 +9,7 @@ _TITLE = re.compile(r'[«"]([^»"\r\n]{1,110})[»"]')
 _TYPE = re.compile(r"\b(?:веб[- ]?сайт|сайт|лендинг|портфолио|интернет[- ]магазин)\b", re.I)
 _FIELDS = re.compile(
     r"(?<![\w-])(?P<label>часы(?: работы)?|график(?: работы)?|режим работы|"
-    r"меню|каталог|товары|услуги|адрес|телефон|контакты|"
+    r"меню|каталог|товары|услуги|адрес|телефон|контакты|галерея|работы|проекты|кейсы|этапы|"
     r"описание|о нас|слоган|подзаголовок|преимущества|цены)"
     r"(?:\s*[:=]\s*|(?<=часы)\s+(?=\d)|(?<=работы)\s+(?=\d))",
     re.I,
@@ -49,7 +49,7 @@ def make_page(brief, folder, theme=DEFAULT_THEME):
     tagline = ""
     for i, match in enumerate(fields):
         value = _tidy(brief[match.end():fields[i+1].start() if i+1 < len(fields) else len(brief)], 900)
-        value = re.split(r"(?:[.!?]\s+|;\s+)(?:добавь|сделай|пришли|используй)\b", value,
+        value = re.split(r"(?:[.!?]\s+|;\s+)(?:добавь|сделай|пришли|используй|убери|без\s+(?:меню|навигации|анимации|3[dд])|на первом экране)\b", value,
                          maxsplit=1, flags=re.I)[0].strip(" .")
         if not value:
             continue
@@ -83,4 +83,4 @@ def make_page(brief, folder, theme=DEFAULT_THEME):
             )
     payload = {"title": title, "tagline": tagline,
                "sections": [{"heading": k, "body": v} for k, v in list(sections.items())[:5]]}
-    return render_site(json.dumps(payload, ensure_ascii=False), folder, theme)
+    return render_site(json.dumps(payload, ensure_ascii=False), folder, theme, brief=brief)
