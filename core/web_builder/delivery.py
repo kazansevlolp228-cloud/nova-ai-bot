@@ -7,7 +7,6 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from core.web_builder.builder import NovaWebBuilder
 from core.model_config import ZVENO_KEY_MISSING
-from core.web_builder.offline_catalog import catalog_page
 
 
 SITE_COMMAND = re.compile(
@@ -67,19 +66,21 @@ section{{background:white;border-radius:1rem;padding:1.3rem}}footer{{padding:1re
 
 
 def build_attachment(prompt):
+    if ZVENO_KEY_MISSING:
+        raise RuntimeError("ИИ-провайдер не настроен: сайт нельзя сгенерировать без модели.")
     archive = BytesIO()
     with TemporaryDirectory(prefix="nova-site-") as directory:
         builder = NovaWebBuilder(directory)
-        result = None if ZVENO_KEY_MISSING else builder.create_site(prompt, return_folder=True)
+        result = builder.create_site(prompt, return_folder=True)
+        if not isinstance(result, Path):
+            detail = str(result).strip() if result else "модель вернула пустой результат"
+            raise RuntimeError(f"Модель не создала файлы сайта: {detail[:280]}")
         with ZipFile(archive, "w", ZIP_DEFLATED) as package:
-            if isinstance(result, Path):
-                for name in ("index.html", "style.css", "script.js"):
-                    package.write(result / name, name)
-                caption = "Сайт готов. Распакуй архив и открой index.html в браузере."
-            else:
-                kind, _ = builder.detect_site_type(prompt)
-                catalog = catalog_page(prompt, kind)
-                package.writestr("index.html", catalog or starter_page(prompt, kind))
-                reason = "Ключ ZvenoAI ещё не подключён." if ZVENO_KEY_MISSING else "ИИ не завершил генерацию."
-                caption = f"{reason} Сайт собран по шаблону. Распакуй ZIP и открой index.html."
+            for name in ("index.html", "style.css", "script.js"):
+                path = result / name
+                if path.is_file():
+                    package.write(path, name)
+            if not (result / "index.html").is_file():
+                raise RuntimeError("Модель не создала index.html; архив не отправлен.")
+            caption = "Сайт создан по согласованному описанию. Распакуй архив и открой index.html."
     return archive.getvalue(), caption
