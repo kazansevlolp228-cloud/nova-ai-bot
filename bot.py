@@ -3,15 +3,17 @@ import os
 import secrets
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram import F
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from aiogram.filters import CommandStart
 from aiogram.types import (
     Message,
     BufferedInputFile,
     CallbackQuery,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -38,6 +40,8 @@ ALLOWED_USER_IDS = frozenset(
     if value.strip().isdigit()
 )
 MINI_APP_URL = os.getenv("NOVA_MINI_APP_URL", "").strip()
+START_STICKER_SET = os.getenv("NOVA_START_STICKER_SET", "").strip()
+START_MEDIA_DIR = Path(__file__).resolve().parent / "assets"
 parsed_mini_app_url = urlparse(MINI_APP_URL)
 if parsed_mini_app_url.scheme != "https" or not parsed_mini_app_url.netloc:
     MINI_APP_URL = ""
@@ -59,7 +63,7 @@ MODEL_REQUEST_SEMAPHORE = asyncio.Semaphore(2)
 
 
 def main_menu():
-    return InlineKeyboardMarkup(inline_keyboard=[
+    rows = [
         [
             InlineKeyboardButton(
                 text="🧠 Память",
@@ -74,14 +78,12 @@ def main_menu():
             InlineKeyboardButton(
                 text="ℹ️ Помощь",
                 callback_data="help"
-            ),
-            InlineKeyboardButton(
-                text="🎭 Стикеры NOVA",
-                url="https://t.me/addstickers/NOVAAIMotion"
             )
         ],
-        [InlineKeyboardButton(text="💻 Управление ПК", callback_data="computer_help")]
-    ])
+    ]
+    if os.name == "nt":
+        rows.append([InlineKeyboardButton(text="💻 Управление ПК", callback_data="computer_help")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def mini_app_keyboard():
@@ -321,33 +323,50 @@ async def offer_computer_action(message, text, user_id):
     return True
 
 
+async def send_start_sticker(message: Message):
+    if START_STICKER_SET:
+        try:
+            sticker_set = await message.bot.get_sticker_set(name=START_STICKER_SET)
+            if sticker_set.stickers:
+                await message.answer_sticker(sticker_set.stickers[0].file_id)
+                return
+        except TelegramAPIError:
+            pass
+
+    try:
+        await message.answer_sticker(FSInputFile(START_MEDIA_DIR / "nova-star.webp"))
+    except (OSError, TelegramAPIError):
+        pass
+
+
 @dp.message(CommandStart())
 async def start(message: Message):
     if not is_allowed(message.from_user.id if message.from_user else None):
         await message.answer("Доступ к NOVA пока не настроен для этого аккаунта.")
         return
 
-    computer_note = (
-        "Некоторые приложения на этом Windows-компьютере могу открыть после твоего подтверждения."
-        if os.name == "nt"
-        else "На этом сервере доступ к твоему домашнему компьютеру не подключён."
-    )
-    await message.answer(
-        f"🤖 Привет! Я NOVA AI.\n\n"
-        f"Помогаю с идеями, планами и проектами. {computer_note}\n\n"
-        "Выбери нужный раздел:",
-        reply_markup=main_menu()
-    )
+    if not is_private_chat(message):
+        await message.answer("Привет! Я NOVA AI. Открой личный чат, чтобы создать сайт или открыть меню.")
+        return
+
+    greeting = "Привет! Я NOVA AI. Помогу собрать сайт и пришлю его в ZIP.\n\nПопробуй: /site портфолио фотографа"
+    menu = main_menu()
+    try:
+        await message.answer_photo(
+            FSInputFile(START_MEDIA_DIR / "nova-start.jpg"),
+            caption=greeting,
+            reply_markup=menu,
+        )
+    except (OSError, TelegramAPIError):
+        await message.answer(greeting, reply_markup=menu)
 
     if MINI_APP_URL:
         await message.answer(
-            "Открой Mini App кнопкой ниже. Отправленный запрос появится в этом чате.",
+            "Открыть NOVA Mini App можно кнопкой ниже.",
             reply_markup=mini_app_keyboard(),
         )
-    else:
-        await message.answer(
-            "Mini App собран. Для запуска укажи NOVA_MINI_APP_URL с публичным HTTPS-адресом."
-        )
+
+    await send_start_sticker(message)
 
 
 @dp.callback_query()
