@@ -30,6 +30,7 @@ from core.agent import NovaAgent
 from core.web_builder.delivery import build_attachment, site_request
 from core.web_builder.builder import NovaWebBuilder
 from core.web_builder.preview import render_design_preview
+from core.web_builder.site_links import SitePreview
 from core.model_config import MODEL_IS_LOCAL, MODEL_NAME, SEND_PERSONAL_CONTEXT_TO_MODEL
 from memory.database import clear_user_memory
 from tools.computer_control import action_from_text, execute_approved_action
@@ -54,6 +55,7 @@ if not TOKEN:
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 nova = NovaAgent()
+site_links = SitePreview(os.getenv("NOVA_PREVIEW_ORIGIN", "").strip())
 PENDING_PC_ACTIONS = {}
 PENDING_MEMORY_CLEAR = {}
 PENDING_WORKSPACE_FILES = {}
@@ -471,7 +473,16 @@ async def menu_handler(callback: CallbackQuery):
                     "ИИ не смог создать сайт. ZIP из шаблона не отправляю. Проверь доступность модели и попробуй снова."
                 )
                 return
-        await callback.message.answer_document(BufferedInputFile(data, filename="nova-site.zip"), caption=caption)
+        preview = await site_links.url_for(data)
+        markup = None
+        if preview:
+            caption += "\nПредпросмотр доступен до 24 часов всем, у кого есть ссылка."
+            markup = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="🌐 Открыть сайт", url=preview),
+            ]])
+        await callback.message.answer_document(
+            BufferedInputFile(data, filename="nova-site.zip"), caption=caption, reply_markup=markup
+        )
         await status.edit_text("Готово: сайт создан по согласованному запросу и отправлен ZIP-архивом.")
         return
 
@@ -739,6 +750,7 @@ async def main():
     print("================================")
 
     delay = 2
+    await site_links.start()
     try:
         while True:
             try:
@@ -750,6 +762,7 @@ async def main():
                 delay = min(delay * 2, 60)
         await dp.start_polling(bot, close_bot_session=False)
     finally:
+        await site_links.close()
         await bot.session.close()
 
 
