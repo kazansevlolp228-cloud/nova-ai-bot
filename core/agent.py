@@ -23,6 +23,7 @@ from core.model_config import (
     MODEL_TIMEOUT_SECONDS,
     SEND_PERSONAL_CONTEXT_TO_MODEL,
     model_connection_message,
+    ZVENO_KEY_MISSING,
 )
 
 
@@ -223,6 +224,9 @@ class NovaAgent:
 
             results = search_web(query, 2)
 
+            if ZVENO_KEY_MISSING:
+                return results
+
             if "не найдено" in results.lower():
                 return results
 
@@ -249,6 +253,10 @@ class NovaAgent:
             )
 
         # Ответ модели
+        if ZVENO_KEY_MISSING:
+            return ("Для ответов ИИ нужен ключ ZvenoAI в настройках NOVA. "
+                    "Пока доступны «мои задачи», «память» и создание сайтов по шаблону. "
+                    "Например: создай сайт кофейни «Зёрна».")
         try:
             messages = [{"role": "system", "content": self.system}]
             if user_id is not None and SEND_PERSONAL_CONTEXT_TO_MODEL:

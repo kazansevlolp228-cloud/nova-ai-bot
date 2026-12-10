@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from core.web_builder.builder import NovaWebBuilder
+from core.model_config import ZVENO_KEY_MISSING
+from core.web_builder.offline_catalog import catalog_page
 
 
 SITE_COMMAND = re.compile(
@@ -68,7 +70,7 @@ def build_attachment(prompt):
     archive = BytesIO()
     with TemporaryDirectory(prefix="nova-site-") as directory:
         builder = NovaWebBuilder(directory)
-        result = builder.create_site(prompt, return_folder=True)
+        result = None if ZVENO_KEY_MISSING else builder.create_site(prompt, return_folder=True)
         with ZipFile(archive, "w", ZIP_DEFLATED) as package:
             if isinstance(result, Path):
                 for name in ("index.html", "style.css", "script.js"):
@@ -76,7 +78,8 @@ def build_attachment(prompt):
                 caption = "Сайт готов. Распакуй архив и открой index.html в браузере."
             else:
                 kind, _ = builder.detect_site_type(prompt)
-                package.writestr("index.html", starter_page(prompt, kind))
-                caption = ("ИИ не завершил генерацию. В архиве стартовый шаблон по твоему описанию. "
-                           "Распакуй его и открой index.html.")
+                catalog = catalog_page(prompt, kind)
+                package.writestr("index.html", catalog or starter_page(prompt, kind))
+                reason = "Ключ ZvenoAI ещё не подключён." if ZVENO_KEY_MISSING else "ИИ не завершил генерацию."
+                caption = f"{reason} Сайт собран по шаблону. Распакуй ZIP и открой index.html."
     return archive.getvalue(), caption

@@ -33,6 +33,7 @@ if (
 
 MODEL_IS_LOCAL = _is_loopback
 MODEL_HOST = _parsed_model_url.hostname
+ZVENO_KEY_MISSING = MODEL_HOST == "api.zveno.ai" and not MODEL_API_KEY
 RUNNING_ON_BOTHOST = all(os.getenv(name) for name in ("BOT_ID", "USER_ID", "TEMPLATE"))
 
 
