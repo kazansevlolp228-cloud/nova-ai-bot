@@ -26,6 +26,8 @@ load_dotenv()
 
 from core.agent import NovaAgent
 from core.web_builder.delivery import build_attachment, site_request
+from core.web_builder.builder import NovaWebBuilder
+from core.web_builder.preview import render_design_preview
 from core.model_config import MODEL_IS_LOCAL, MODEL_NAME, SEND_PERSONAL_CONTEXT_TO_MODEL
 from memory.database import clear_user_memory
 from tools.computer_control import action_from_text, execute_approved_action
@@ -51,7 +53,10 @@ nova = NovaAgent()
 PENDING_PC_ACTIONS = {}
 PENDING_MEMORY_CLEAR = {}
 PENDING_WORKSPACE_FILES = {}
+PENDING_SITE_GENERATIONS = {}
+SITE_REVISE_USERS = set()
 PC_CONFIRM_TTL_SECONDS = 90
+SITE_PREVIEW_TTL_SECONDS = 10 * 60
 MODEL_REQUESTS_PER_MINUTE = 12
 MODEL_REQUEST_WINDOW_SECONDS = 60
 MODEL_REQUEST_TIMES = defaultdict(deque)
@@ -123,27 +128,53 @@ def consume_model_request(user_id):
 
 
 async def answer_with_nova(message, prompt, user_id, *, from_app=False):
-    brief = site_request(prompt, from_app)
+    brief = prompt.strip() if user_id in SITE_REVISE_USERS else site_request(prompt, from_app)
+    if user_id in SITE_REVISE_USERS:
+        SITE_REVISE_USERS.discard(user_id)
     if brief is not None:
         if not is_private_chat(message):
             await message.answer("Создание сайта доступно в личном чате с NOVA.")
             return
         if not brief or len(brief) > 2500:
-            await message.answer("Укажи описание сайта до 2500 символов, например: /site портфолио фотографа.")
+            await message.answer("Опиши сайт до 2500 символов — цель, стиль, разделы и нужные функции.")
             return
-    if not consume_model_request(user_id):
-        await message.answer("Слишком много запросов подряд. Подожди минуту и попробуй снова.")
+        try:
+            site_type, _ = await asyncio.to_thread(NovaWebBuilder().detect_site_type, brief)
+            image = await asyncio.to_thread(render_design_preview, brief, site_type)
+        except Exception as error:
+            print(f"NOVA SITE PREVIEW ERROR: {error}", flush=True)
+            await message.answer("Не удалось подготовить картинку предпросмотра. Попробуй уточнить описание.")
+            return
+        now = time.monotonic()
+        for token, pending in list(PENDING_SITE_GENERATIONS.items()):
+            if pending["expires_at"] <= now:
+                PENDING_SITE_GENERATIONS.pop(token, None)
+        token = secrets.token_urlsafe(8)
+        PENDING_SITE_GENERATIONS[token] = {
+            "user_id": user_id,
+            "prompt": brief,
+            "expires_at": now + SITE_PREVIEW_TTL_SECONDS,
+        }
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Да, генерируй сайт", callback_data=f"site:yes:{token}")],
+            [
+                InlineKeyboardButton(text="✏️ Изменить запрос", callback_data=f"site:edit:{token}"),
+                InlineKeyboardButton(text="Отмена", callback_data=f"site:no:{token}"),
+            ],
+        ])
+        await message.answer_photo(
+            BufferedInputFile(image, filename="nova-site-concept.png"),
+            caption=(
+                f"Предварительный макет: {site_type}.\n\n"
+                "Это концепт внешнего вида, а не готовый сайт. Проверь его и нажми «Да, генерируй сайт»; "
+                "до согласия модель не запускается."
+            ),
+            reply_markup=keyboard,
+        )
         return
 
-    if brief is not None:
-        await message.answer("Собираю сайт. Когда он будет готов, пришлю ZIP с файлами.")
-        async with MODEL_REQUEST_SEMAPHORE:
-            try:
-                data, caption = await asyncio.to_thread(build_attachment, brief)
-            except OSError:
-                await message.answer("Не удалось собрать архив сайта на сервере. Попробуй ещё раз.")
-                return
-        await message.answer_document(BufferedInputFile(data, filename="nova-site.zip"), caption=caption)
+    if not consume_model_request(user_id):
+        await message.answer("Слишком много запросов подряд. Подожди минуту и попробуй снова.")
         return
 
     await message.answer("⚡ NOVA думает...")
@@ -357,6 +388,53 @@ async def menu_handler(callback: CallbackQuery):
         return
 
     action = callback.data
+
+    if action and action.startswith("site:"):
+        parts = action.split(":", 2)
+        if len(parts) != 3 or parts[1] not in {"yes", "edit", "no"}:
+            await callback.answer("Запрос не распознан.", show_alert=True)
+            return
+        if not callback.message or not is_private_chat(callback.message):
+            await callback.answer("Создание сайта доступно только в личном чате.", show_alert=True)
+            return
+        pending = PENDING_SITE_GENERATIONS.get(parts[2])
+        if not pending or pending["user_id"] != callback.from_user.id:
+            await callback.answer("Макет устарел или принадлежит другому аккаунту.", show_alert=True)
+            return
+        if pending["expires_at"] <= time.monotonic():
+            PENDING_SITE_GENERATIONS.pop(parts[2], None)
+            await callback.answer("Время согласования истекло. Отправь запрос ещё раз.", show_alert=True)
+            return
+        PENDING_SITE_GENERATIONS.pop(parts[2], None)
+        await callback.message.edit_reply_markup(reply_markup=None)
+        if parts[1] == "no":
+            await callback.answer("Отменено.")
+            await callback.message.answer("Остановлено. Генерация сайта не запускалась.")
+            return
+        if parts[1] == "edit":
+            SITE_REVISE_USERS.add(callback.from_user.id)
+            await callback.answer("Жду обновлённый запрос.")
+            await callback.message.answer("Напиши новый промпт сайта одним сообщением. Я снова покажу макет и подожду согласия.")
+            return
+        if not consume_model_request(callback.from_user.id):
+            await callback.answer("Слишком много запросов. Подожди минуту.", show_alert=True)
+            await callback.message.answer("Лимит запросов исчерпан; макет сохранён только в чате. Отправь запрос заново через минуту.")
+            return
+        await callback.answer("Запускаю генерацию по согласованному макету…")
+        status = await callback.message.answer("Создаю сайт по твоему промпту. Это может занять несколько минут…")
+        async with MODEL_REQUEST_SEMAPHORE:
+            try:
+                data, caption = await asyncio.to_thread(build_attachment, pending["prompt"])
+            except Exception as error:
+                print(f"NOVA SITE GENERATION ERROR: {error}", flush=True)
+                await status.edit_text(
+                    "ИИ не смог создать сайт. ZIP из шаблона не отправляю. Проверь доступность модели и попробуй снова."
+                )
+                return
+        await callback.message.answer_document(BufferedInputFile(data, filename="nova-site.zip"), caption=caption)
+        await status.edit_text("Готово: сайт создан по согласованному запросу и отправлен ZIP-архивом.")
+        return
+
 
     if action and action.startswith("mem:"):
         parts = action.split(":", 2)
