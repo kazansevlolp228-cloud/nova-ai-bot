@@ -3,15 +3,17 @@ import os
 import secrets
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram import F
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from aiogram.filters import CommandStart
 from aiogram.types import (
     Message,
     BufferedInputFile,
     CallbackQuery,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -40,6 +42,8 @@ ALLOWED_USER_IDS = frozenset(
     if value.strip().isdigit()
 )
 MINI_APP_URL = os.getenv("NOVA_MINI_APP_URL", "").strip()
+START_MEDIA_DIR = Path(__file__).resolve().parent / "assets"
+STICKER_SET = "NOVAAIMotion"
 parsed_mini_app_url = urlparse(MINI_APP_URL)
 if parsed_mini_app_url.scheme != "https" or not parsed_mini_app_url.netloc:
     MINI_APP_URL = ""
@@ -82,7 +86,7 @@ def main_menu():
             ),
             InlineKeyboardButton(
                 text="🎭 Стикеры NOVA",
-                url="https://t.me/addstickers/NOVAAIMotion"
+                callback_data="nova_sticker"
             )
         ],
         [InlineKeyboardButton(text="💻 Управление ПК", callback_data="computer_help")]
@@ -358,17 +362,24 @@ async def start(message: Message):
         await message.answer("Доступ к NOVA пока не настроен для этого аккаунта.")
         return
 
-    computer_note = (
-        "Некоторые приложения на этом Windows-компьютере могу открыть после твоего подтверждения."
-        if os.name == "nt"
-        else "На этом сервере доступ к твоему домашнему компьютеру не подключён."
+    if not is_private_chat(message):
+        await message.answer("Привет! Я NOVA. Открой личный чат, чтобы начать.")
+        return
+
+    greeting = (
+        "Привет! Я NOVA ✨\n\n"
+        "Помогу собрать сайт, написать текст или разобраться в вопросе.\n"
+        "Для начала напиши: «Создай сайт кофейни»."
     )
-    await message.answer(
-        f"🤖 Привет! Я NOVA AI.\n\n"
-        f"Помогаю с идеями, планами и проектами. {computer_note}\n\n"
-        "Выбери нужный раздел:",
-        reply_markup=main_menu()
-    )
+    menu = main_menu()
+    try:
+        await message.answer_photo(
+            FSInputFile(START_MEDIA_DIR / "nova-start.jpg"),
+            caption=greeting,
+            reply_markup=menu,
+        )
+    except (OSError, TelegramAPIError):
+        await message.answer(greeting, reply_markup=menu)
 
     if MINI_APP_URL:
         await message.answer(
@@ -379,6 +390,35 @@ async def start(message: Message):
         await message.answer(
             "Mini App собран. Для запуска укажи NOVA_MINI_APP_URL с публичным HTTPS-адресом."
         )
+
+
+@dp.callback_query(F.data == "nova_sticker")
+async def nova_sticker(callback: CallbackQuery):
+    user = callback.from_user.id
+    message = callback.message
+    if not is_allowed(user):
+        await callback.answer("Доступ не разрешён.", show_alert=True)
+        return
+    if not isinstance(message, Message) or not is_private_chat(message) or message.chat.id != user:
+        await callback.answer("Открой личный чат с NOVA.", show_alert=True)
+        return
+
+    await callback.answer()
+    pack = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="Открыть весь набор", url=f"https://t.me/addstickers/{STICKER_SET}",
+    )]])
+    try:
+        pack_result = await callback.bot.get_sticker_set(name=STICKER_SET)
+        if pack_result.stickers:
+            await message.answer_sticker(pack_result.stickers[0].file_id, reply_markup=pack)
+            return
+    except TelegramAPIError:
+        pass
+
+    try:
+        await message.answer_sticker(FSInputFile(START_MEDIA_DIR / "nova-star.webp"), reply_markup=pack)
+    except (OSError, TelegramAPIError):
+        await message.answer("Не удалось прислать стикер. Попробуй чуть позже.")
 
 
 @dp.callback_query()

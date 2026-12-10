@@ -1,4 +1,7 @@
 import re
+import logging
+
+import httpx
 from html import escape
 from io import BytesIO
 from pathlib import Path
@@ -7,6 +10,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from core.web_builder.builder import NovaWebBuilder
 from core.model_config import ZVENO_KEY_MISSING
+from core.web_builder.offline_brief import make_page
+from core.web_builder.themes import resolve_theme
+
+logger = logging.getLogger(__name__)
 
 
 SITE_COMMAND = re.compile(
@@ -65,7 +72,7 @@ section{{background:white;border-radius:1rem;padding:1.3rem}}footer{{padding:1re
 <div class="cards">{cards}</div></main><footer>Черновик для редактирования · NOVA</footer></body></html>"""
 
 
-def build_attachment(prompt):
+def _build_with_model(prompt):
     if ZVENO_KEY_MISSING:
         raise RuntimeError("ИИ-провайдер не настроен: сайт нельзя сгенерировать без модели.")
     archive = BytesIO()
@@ -84,3 +91,48 @@ def build_attachment(prompt):
                 raise RuntimeError("Модель не создала index.html; архив не отправлен.")
             caption = "Сайт создан по согласованному описанию. Распакуй архив и открой index.html."
     return archive.getvalue(), caption
+
+_STYLE_CLAUSE = re.compile(
+    r"(?<![\w\[])стиль\s*:\s*(studio|editorial|minimal|dark|студийный|журнальный|"
+    r"минималистичный|тёмный|темный)(?=\s*[.;\n]|\s*$)\s*[.;]?", re.I
+)
+_FIELDS_WORTH_PUBLISHING = re.compile(
+    r"\b(?:меню|каталог|товары|услуги|адрес|телефон|контакты|"
+    r"часы(?: работы)?|график(?: работы)?|описание|о нас|слоган|цены)\s*:\s*[^\s;.,]", re.I
+)
+
+
+def _styled_brief(prompt):
+    group = _STYLE_CLAUSE.search(prompt)
+    original, theme = resolve_theme(prompt)
+    if original != prompt.strip():
+        return original, theme
+    if group:
+        clean = (prompt[:group.start()] + prompt[group.end():]).strip()
+        return resolve_theme(clean + " [стиль: " + group[1] + "]")
+    if re.search(r"кофейн|кафе|ресторан|салон красоты|фотограф", original, re.I):
+        return resolve_theme(original + " [стиль: editorial]")
+    if re.search(r"гаджет|компьютер|электроник|кибер|игров", original, re.I):
+        return resolve_theme(original + " [стиль: dark]")
+    return original, theme
+
+
+def build_attachment(prompt):
+    try:
+        return _build_with_model(prompt)
+    except (RuntimeError, ValueError, httpx.HTTPError) as error:
+        logger.warning("NOVA site model path fell back: %s", type(error).__name__)
+        brief, theme = _styled_brief(prompt)
+        # A brief with no substantive fields is not a finished site.
+        if not _FIELDS_WORTH_PUBLISHING.search(brief):
+            raise RuntimeError("Укажи меню, услуги, часы, адрес или описание проекта.") from None
+        archive = BytesIO()
+        with TemporaryDirectory(prefix="nova-static-site-") as directory:
+            result = make_page(brief, directory, theme)
+            with ZipFile(archive, "w", ZIP_DEFLATED) as package:
+                for name in ("index.html", "style.css"):
+                    package.write(result / name, name)
+        return archive.getvalue(), (
+            "Сайт собран без ИИ из твоих данных: модель сейчас недоступна. "
+            "Распакуй архив и открой index.html."
+        )
