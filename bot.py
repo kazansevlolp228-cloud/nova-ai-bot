@@ -8,7 +8,7 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher
 from aiogram import F
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     Message,
     BufferedInputFile,
@@ -27,6 +27,7 @@ import json
 load_dotenv()
 
 from core.agent import NovaAgent
+from core.lead_flow import LeadFlow
 from core.web_builder.delivery import build_attachment, site_request
 from core.web_builder.builder import NovaWebBuilder
 from core.web_builder.preview import render_design_preview
@@ -55,6 +56,11 @@ if not TOKEN:
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 nova = NovaAgent()
+owner_setting = os.getenv("NOVA_OWNER_ID", "").strip()
+owner_id = int(owner_setting) if owner_setting.isascii() and owner_setting.isdigit() and len(owner_setting) <= 16 else None
+if not owner_setting and len(ALLOWED_USER_IDS) == 1:
+    owner_id = next(iter(ALLOWED_USER_IDS))
+lead_flow = LeadFlow(owner_id if owner_id in ALLOWED_USER_IDS else None)
 site_links = SitePreview(os.getenv("NOVA_PREVIEW_ORIGIN", "").strip())
 PENDING_PC_ACTIONS = {}
 PENDING_MEMORY_CLEAR = {}
@@ -423,6 +429,16 @@ async def nova_sticker(callback: CallbackQuery):
         await message.answer("Не удалось прислать стикер. Попробуй чуть позже.")
 
 
+@dp.message(Command("leads"))
+async def leads_command(message: Message, command):
+    await lead_flow.lookup(message, command.args, slash=True)
+
+
+@dp.callback_query(F.data.startswith("lead:"))
+async def choose_lead(callback: CallbackQuery):
+    await lead_flow.choose(callback)
+
+
 @dp.callback_query()
 async def menu_handler(callback: CallbackQuery):
     if not is_allowed(callback.from_user.id):
@@ -672,6 +688,9 @@ async def handle_web_app_data(message: Message):
         await message.answer("Запрос должен содержать от 1 до 2000 символов.")
         return
 
+    if await lead_flow.lookup(message, prompt.strip()):
+        return
+
     if await offer_memory_clear(message, prompt.strip(), message.from_user.id):
         return
 
@@ -695,6 +714,9 @@ async def handle_message(message: Message):
 
     if not message.text:
         await message.answer("Пока я принимаю только текст.")
+        return
+
+    if await lead_flow.lookup(message, message.text):
         return
 
     text = message.text.strip().lower()
