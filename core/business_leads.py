@@ -36,6 +36,7 @@ class BusinessLead:
     address: str
     telegram: str | None
     source: str
+    facts: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class LeadResult:
     requested: int
     telegram_only: bool
     leads: tuple[BusinessLead, ...]
+    category: str = "beauty"
 
 
 def _city_name(value):
@@ -61,9 +63,12 @@ def _literal(s):
     return json.dumps(s, ensure_ascii=False)
 
 
-def _query(city, telegram_only):
+def _query(city, telegram_only, category="beauty"):
     name = _literal(city)
     extra = '["contact:telegram"]' if telegram_only else ""
+    pairs = (("amenity", "restaurant"), ("amenity", "cafe"), ("amenity", "fast_food")) if category == "food" else (
+        ("shop", "beauty"), ("shop", "hairdresser"))
+    selectors = "\n".join(f'  nwr["{key}"="{value}"]["name"]{extra}(area.cityareas);' for key, value in pairs)
     return f"""[out:json][timeout:18][maxsize:33554432];
 (
   rel["boundary"="administrative"]["name"={name}];
@@ -73,8 +78,7 @@ def _query(city, telegram_only):
 .cities out tags 8;
 .cities map_to_area -> .cityareas;
 (
-  nwr["shop"="beauty"]["name"]{extra}(area.cityareas);
-  nwr["shop"="hairdresser"]["name"]{extra}(area.cityareas);
+{selectors}
 )->.shops;
 .shops out tags 200;
 """
@@ -114,7 +118,7 @@ def _fetch(query):
         checked = datetime.now(timezone.utc)
         # Discard contact details we never use before putting anything into the cache.
         keep = ("boundary", "shop", "name", "contact:telegram", "addr:street",
-                "addr:place", "addr:housenumber", "disused", "abandoned", "closed",
+                "addr:place", "addr:housenumber", "amenity", "cuisine", "delivery", "takeaway", "disused", "abandoned", "closed",
                 "demolished", "vacant")
         entries = [
             {"type": e.get("type"), "id": e.get("id"), "tags": {k: e["tags"][k] for k in keep if k in e["tags"]}}
@@ -155,12 +159,14 @@ def _telegram(value):
     return "https://t.me/" + user
 
 
-def find_leads(city, count=15, *, telegram_only=False):
+def find_leads(city, count=15, *, telegram_only=False, category="beauty"):
     """Fetch up to 15 beauty businesses; Telegram is source-tagged, not ownership-checked."""
     city = _city_name(city)
     if type(count) is not int or not 1 <= count <= MAX_COUNT:
         raise ValueError(f"Количество салонов должно быть от 1 до {MAX_COUNT}.")
-    elements, checked = _fetch(_query(city, telegram_only))
+    if category not in {"beauty", "food"}:
+        raise ValueError("Неизвестный тип поиска.")
+    elements, checked = _fetch(_query(city, telegram_only, category))
     boundaries = set()
     for e in elements:
         if not isinstance(e, dict):
@@ -179,7 +185,12 @@ def find_leads(city, count=15, *, telegram_only=False):
             continue
         tags = e.get("tags")
         kind, eid = e.get("type"), e.get("id")
-        if not isinstance(tags, dict) or tags.get("shop") not in {"beauty", "hairdresser"}:
+        if not isinstance(tags, dict):
+            continue
+        if category == "food":
+            if tags.get("amenity") not in {"restaurant", "cafe", "fast_food"}:
+                continue
+        elif tags.get("shop") not in {"beauty", "hairdresser"}:
             continue
         if kind not in {"node", "way", "relation"} or type(eid) is not int or not 0 < eid < (1 << 63):
             continue
@@ -195,7 +206,16 @@ def find_leads(city, count=15, *, telegram_only=False):
         street = _text(tags.get("addr:street") or tags.get("addr:place"), 72)
         house = _text(tags.get("addr:housenumber"), 24)
         address = " ".join(x for x in (street, house) if x)
-        candidates.append(BusinessLead(name, address, telegram, f"https://www.openstreetmap.org/{kind}/{eid}"))
+        facts = []
+        if category == "food":
+            cuisine = _text(tags.get("cuisine"), 100)
+            if cuisine:
+                facts.append(("кухня по карточке", cuisine))
+            if tags.get("delivery") in ("yes", "only"):
+                facts.append(("доставка по карточке", "указана"))
+            if tags.get("takeaway") in ("yes", "only"):
+                facts.append(("заказ навынос по карточке", "указан"))
+        candidates.append(BusinessLead(name, address, telegram, f"https://www.openstreetmap.org/{kind}/{eid}", tuple(facts)))
     candidates.sort(key=lambda x: (not x.telegram, not x.address, x.name.casefold(), x.source))
     leads, seen_sources, seen_businesses = [], set(), set()
     for lead in candidates:
@@ -207,12 +227,13 @@ def find_leads(city, count=15, *, telegram_only=False):
         leads.append(lead)
         if len(leads) == count:
             break
-    return LeadResult(city, checked, count, telegram_only, tuple(leads))
+    return LeadResult(city, checked, count, telegram_only, tuple(leads), category)
 
 
 def format_leads(result):
     stamp = result.checked_at.strftime("%d.%m.%Y %H:%M UTC")
-    lines = [f"Салоны и парикмахерские · {result.city}", f"Найдено: {len(result.leads)} из {result.requested} · Проверка источника: {stamp}"]
+    label = "Рестораны и кафе" if result.category == "food" else "Салоны и парикмахерские"
+    lines = [f"{label} · {result.city}", f"Найдено: {len(result.leads)} из {result.requested} · Проверка источника: {stamp}"]
     for i, lead in enumerate(result.leads, 1):
         lines.extend(("", f"{i}. {lead.name[:72]}" + (f" — {lead.address[:58]}" if lead.address else ""),
                       "Telegram: " + lead.telegram if lead.telegram else "Telegram в карточке не указан",

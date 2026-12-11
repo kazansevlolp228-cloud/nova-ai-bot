@@ -1,7 +1,8 @@
 import os
+import httpx
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.types import Update
 from core import lead_flow
@@ -30,16 +31,17 @@ class LeadDraftTests(unittest.IsolatedAsyncioTestCase):
         item=BusinessLead("Салон Маяк","Баумана, 10","https://t.me/demo_salon","https://www.openstreetmap.org/node/42")
         with patch.object(app,"lead_flow",lead_flow.LeadFlow(123)), \
              patch.object(lead_flow,"find_leads",return_value=self.result(item)) as lookup, \
+             patch.object(lead_flow,"_model_draft",return_value="Салон Маяк, добрый день! Можно показать пример записи?") as model, \
              patch.object(app.bot.session,"make_request",new_callable=AsyncMock) as send:
             await self.dispatch(text="/leads 2 Казань")
-            lookup.assert_called_once_with("Казань",2,telegram_only=False)
+            lookup.assert_called_once_with("Казань",2,telegram_only=False,category="beauty")
             k=send.await_args.args[1].reply_markup.inline_keyboard[0][0]
             self.assertEqual(k.text,"Подготовить текст о компании")
             await self.dispatch(data=k.callback_data)
             k=send.await_args.args[1].reply_markup.inline_keyboard[0][0]
             await self.dispatch(data=k.callback_data)
             draft=send.await_args.args[1]
-            self.assertIn("Салон Маяк",draft.text); self.assertIn("Баумана, 10",draft.text)
+            self.assertIn("Салон Маяк",draft.text); model.assert_called_once_with(item,"Казань","beauty")
             self.assertIn("openstreetmap.org/node/42",draft.text)
             self.assertEqual(draft.chat_id,123)
             self.assertTrue(all(getattr(req.args[1],"chat_id",123)==123 for req in send.await_args_list))
@@ -64,3 +66,38 @@ class LeadDraftTests(unittest.IsolatedAsyncioTestCase):
             app.lead_flow.current=(token, -1,self.result())
             await self.dispatch(data=f"lead:{token}:menu")
             self.assertIn("устарел",send.await_args.args[1].text)
+
+    async def test_restaurant_request_and_directory_details(self):
+        from core.lead_request import lead_request
+        from core.business_leads import find_leads
+
+        request = lead_request("Найди 2 ресторана в Казани")
+        self.assertEqual((request.city, request.count, request.category), ("Казани", 2, "food"))
+        elements = [
+            {"type":"relation","id":1,"tags":{"boundary":"administrative"}},
+            {"type":"node","id":2,"tags":{"amenity":"restaurant","name":"Бургерная","cuisine":"burger","takeaway":"yes"}},
+        ]
+        with patch("core.business_leads._fetch",return_value=(elements,datetime.now(timezone.utc))) as source:
+            result = find_leads(request.city,request.count,category=request.category)
+        self.assertIn('["amenity"="restaurant"]',source.call_args.args[0])
+        self.assertEqual((result.category,result.city),("food","Казань"))
+        self.assertEqual(dict(result.leads[0].facts)["заказ навынос по карточке"],"указан")
+
+    async def test_model_payload_is_business_specific_and_429_has_no_template(self):
+        client = MagicMock()
+        first = BusinessLead("Самоцвет","Арбат, 2",None,"source",(("кухня по карточке","burger"),))
+        second = BusinessLead("Сосна","Арбат, 3",None,"source",(("кухня по карточке","pizza"),))
+        client.post.side_effect = [
+            httpx.Response(200,request=httpx.Request("POST","https://example.test"),json={
+                "choices":[{"message":{"content":"Здравствуйте! Могу показать, как принимать заказы на бургеры через Telegram?"}}]}),
+            httpx.Response(429),
+        ]
+        with patch.object(lead_flow.httpx,"Client") as factory, \
+             patch.object(lead_flow,"ZVENO_KEY_MISSING",False), \
+             patch.object(lead_flow,"RUNNING_ON_BOTHOST",False):
+            factory.return_value.__enter__.return_value = client
+            self.assertIn("бургеры",lead_flow._model_draft(first,"Москва","food"))
+            with self.assertRaisesRegex(lead_flow.LeadDraftError,"Лимит модели"):
+                lead_flow._model_draft(second,"Москва","food")
+        self.assertIn("burger",client.post.call_args_list[0].kwargs["json"]["messages"][1]["content"])
+        self.assertIn("pizza",client.post.call_args_list[1].kwargs["json"]["messages"][1]["content"])
