@@ -13,7 +13,6 @@ from memory.database import (
     contains_sensitive_secret,
 )
 from tools.search import search_web, read_page
-from tools.lead_finder import find_business_leads, parse_lead_request
 from core.planner.planner import NovaPlanner
 from core.tasks.manager import NovaTaskManager
 from core.model_usage import record_model_usage
@@ -206,14 +205,6 @@ class NovaAgent:
 
         if lower in ("удали мою историю", "очисти историю", "удали всю мою память"):
             return "Для удаления памяти отправь эту команду боту и подтверди действие кнопкой."
-
-        # Prospect search uses public, source-linked business pages only.
-        lead_request = parse_lead_request(text)
-        if lead_request is not None:
-            count, search_phrase = lead_request
-            if not search_phrase:
-                return "Напиши нишу и город. Например: «найди клиентов 20 салон красоты Уфа»."
-            return find_business_leads(search_phrase, count)
 
         # Поиск
         query = None
