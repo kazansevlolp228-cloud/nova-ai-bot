@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from aiogram import Bot, Dispatcher
 from aiogram import F
 from aiogram.exceptions import TelegramNetworkError
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     Message,
     BufferedInputFile,
@@ -17,6 +17,7 @@ from aiogram.types import (
     KeyboardButton,
     ReplyKeyboardMarkup,
     WebAppInfo,
+    BotCommand,
 )
 from dotenv import load_dotenv
 from urllib.parse import urlparse
@@ -33,6 +34,7 @@ from core.model_config import MODEL_IS_LOCAL, MODEL_NAME, SEND_PERSONAL_CONTEXT_
 from memory.database import clear_user_memory
 from tools.computer_control import action_from_text, execute_approved_action
 from tools.workspace_files import create_workspace_text_file, find_project_files, parse_note_request
+from tools.maps_search import find_map_cards, parse_map_search_request
 
 TOKEN = os.getenv("BOT_TOKEN")
 ALLOWED_USER_IDS = frozenset(
@@ -55,6 +57,7 @@ PENDING_PC_ACTIONS = {}
 PENDING_MEMORY_CLEAR = {}
 PENDING_WORKSPACE_FILES = {}
 PENDING_SITE_GENERATIONS = {}
+PENDING_MAP_SEARCH = set()
 SITE_REVISE_USERS = set()
 PC_CONFIRM_TTL_SECONDS = 90
 SITE_PREVIEW_TTL_SECONDS = 10 * 60
@@ -128,6 +131,58 @@ def consume_model_request(user_id):
     history.append(now)
     return True
 
+
+
+async def ensure_search_command_in_menu():
+    try:
+        commands = await bot.get_my_commands()
+        if not any(command.command == "search" for command in commands):
+            commands.append(BotCommand(command="search", description="Найти компании на картах"))
+            await bot.set_my_commands(commands)
+    except Exception as error:
+        print(f"NOVA SEARCH COMMAND MENU ERROR: {error}", flush=True)
+
+
+async def process_maps_search(message: Message, raw_request: str):
+    parsed = parse_map_search_request(raw_request)
+    if parsed is None:
+        await message.answer(
+            "Формат: ниша | город | количество\n"
+            "Например: салон красоты | Уфа | 20\n"
+            "Количество — от 1 до 20."
+        )
+        return
+    niche, city, count = parsed
+    await message.answer("🔎 Ищу публичные карточки организаций…")
+    result = await asyncio.to_thread(find_map_cards, niche, city, count)
+    await answer_long_text(message, result, reply_markup=main_menu())
+
+
+async def begin_maps_search(message: Message, raw_request: str = ""):
+    user_id = message.from_user.id if message.from_user else None
+    if not is_private_chat(message):
+        await message.answer("Поиск доступен в личном чате с NOVA.")
+        return
+    if not raw_request:
+        if user_id is not None:
+            PENDING_MAP_SEARCH.add(user_id)
+        await message.answer(
+            "Что ищем? Отправь одной строкой:\n"
+            "ниша | город | количество\n"
+            "Например: салон красоты | Уфа | 20\n"
+            "Отмена: /cancel"
+        )
+        return
+    await process_maps_search(message, raw_request)
+
+
+@dp.message(Command("search"))
+async def search_command(message: Message):
+    if not is_allowed(message.from_user.id if message.from_user else None):
+        await message.answer("Доступ к NOVA не разрешён.")
+        return
+    argument = message.text.partition(" ")[2].strip() if message.text else ""
+    await begin_maps_search(message, argument)
 
 
 async def answer_long_text(message, text, reply_markup=None, limit=3900):
@@ -628,7 +683,8 @@ async def menu_handler(callback: CallbackQuery):
             "включи историю — сохранять последние сообщения для контекста\n"
             "выключи историю — прекратить сохранение диалога\n"
             "забудь <точный текст> — удалить заметку\n"
-            "найди клиентов 20 салон красоты Уфа — поиск публичных страниц организаций\n"
+            "/search — карточки организаций на Яндекс Картах и 2ГИС\n"
+            "Формат: салон красоты | Уфа | 20\n"
             "удали мою историю — запросить удаление заметок и истории\n"
             "план <задача> — разбить цель на шаги\n"
             "добавь задачу <название> / мои задачи / выполни задачу <номер>\n"
@@ -726,6 +782,18 @@ async def handle_message(message: Message):
 
     text = message.text.strip().lower()
 
+    if text == "/поиск" or text.startswith("/поиск "):
+        await begin_maps_search(message, message.text.partition(" ")[2].strip())
+        return
+
+    if message.from_user and message.from_user.id in PENDING_MAP_SEARCH:
+        PENDING_MAP_SEARCH.discard(message.from_user.id)
+        if text in {"/cancel", "/отмена", "отмена"}:
+            await message.answer("Поиск отменён.", reply_markup=main_menu())
+            return
+        await process_maps_search(message, message.text.strip())
+        return
+
     if text in {"/limits", "лимиты", "лимиты nova"}:
         await message.answer(format_usage_report(message.from_user.id), reply_markup=main_menu())
         return
@@ -750,7 +818,8 @@ async def handle_message(message: Message):
             "запомни ... — сохранить личную заметку\n"
             "включи историю / выключи историю — управление контекстом диалогов\n"
             "забудь <точный текст> — удалить заметку\n"
-            "найди клиентов 20 салон красоты Уфа — поиск публичных страниц организаций\n"
+            "/search — карточки организаций на Яндекс Картах и 2ГИС\n"
+            "Формат: салон красоты | Уфа | 20\n"
             "управление компьютером — доступные действия и подтверждение"
         )
     elif text in ("компьютер", "управление компьютером"):
@@ -791,6 +860,7 @@ async def main():
                 print(f"Telegram недоступен. Повтор подключения через {delay} с.", flush=True)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
+        await ensure_search_command_in_menu()
         await dp.start_polling(bot, close_bot_session=False)
     finally:
         await bot.session.close()
