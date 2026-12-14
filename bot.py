@@ -129,6 +129,31 @@ def consume_model_request(user_id):
     return True
 
 
+
+async def answer_long_text(message, text, reply_markup=None, limit=3900):
+    """Send long tool results in Telegram-safe chunks, keeping lines together when possible."""
+    chunks = []
+    current = ""
+    for line in str(text).splitlines(keepends=True):
+        if len(current) + len(line) > limit and current:
+            chunks.append(current.rstrip())
+            current = ""
+        while len(line) > limit:
+            if current:
+                chunks.append(current.rstrip())
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        current += line
+    if current.strip() or not chunks:
+        chunks.append(current.rstrip())
+    for index, chunk in enumerate(chunks):
+        await message.answer(
+            chunk,
+            reply_markup=reply_markup if index == len(chunks) - 1 else None,
+        )
+
+
 async def answer_with_nova(message, prompt, user_id, *, from_app=False):
     brief = prompt.strip() if user_id in SITE_REVISE_USERS else site_request(prompt, from_app)
     if user_id in SITE_REVISE_USERS:
@@ -187,7 +212,7 @@ async def answer_with_nova(message, prompt, user_id, *, from_app=False):
             response = await asyncio.to_thread(nova.think, prompt, memory_owner_id)
     finally:
         reset_usage_owner(usage_token)
-    await message.answer(response, reply_markup=main_menu())
+    await answer_long_text(message, response, reply_markup=main_menu())
 
 
 def format_usage_report(user_id):
@@ -603,6 +628,7 @@ async def menu_handler(callback: CallbackQuery):
             "включи историю — сохранять последние сообщения для контекста\n"
             "выключи историю — прекратить сохранение диалога\n"
             "забудь <точный текст> — удалить заметку\n"
+            "найди клиентов 20 салон красоты Уфа — поиск публичных страниц организаций\n"
             "удали мою историю — запросить удаление заметок и истории\n"
             "план <задача> — разбить цель на шаги\n"
             "добавь задачу <название> / мои задачи / выполни задачу <номер>\n"
@@ -724,6 +750,7 @@ async def handle_message(message: Message):
             "запомни ... — сохранить личную заметку\n"
             "включи историю / выключи историю — управление контекстом диалогов\n"
             "забудь <точный текст> — удалить заметку\n"
+            "найди клиентов 20 салон красоты Уфа — поиск публичных страниц организаций\n"
             "управление компьютером — доступные действия и подтверждение"
         )
     elif text in ("компьютер", "управление компьютером"):
