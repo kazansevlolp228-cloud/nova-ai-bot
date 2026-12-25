@@ -12,6 +12,7 @@ from aiogram.types import (
     Message,
     BufferedInputFile,
     CallbackQuery,
+    CopyTextButton,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -21,6 +22,7 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 from urllib.parse import urlparse
+import re
 import json
 
 load_dotenv()
@@ -32,7 +34,9 @@ from core.model_config import MODEL_IS_LOCAL, MODEL_NAME, SEND_PERSONAL_CONTEXT_
 from memory.database import clear_user_memory, contains_sensitive_secret
 from tools.computer_control import action_from_text, execute_approved_action
 from tools.workspace_files import create_workspace_text_file, find_project_files, parse_note_request
-from tools.order_finder import parse_order_request, run_order_search
+from tools.order_finder import parse_order_request, run_order_search_cards, _link as verified_order_url
+from tools.lead_cards import order_card_text, business_card_text, copy_text_from_draft
+from tools.business_sources import find_business_candidates
 from tools.maps_search import find_map_cards, parse_map_search_request
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -96,6 +100,7 @@ def main_menu():
             )
         ],
         [InlineKeyboardButton(text="🔎 Найти заказы", callback_data="leads")],
+        [InlineKeyboardButton(text="🏢 Найти компании", callback_data="business")],
         [InlineKeyboardButton(text="📊 Лимиты и токены", callback_data="limits")],
         [InlineKeyboardButton(text="💻 Управление ПК", callback_data="computer_help")]
     ])
@@ -147,7 +152,8 @@ async def ensure_search_command_in_menu():
         additions = [
             BotCommand(command=name, description=label)
             for name, label in (("search", "Найти компании на картах"),
-                                ("leads", "Заказы и черновики откликов"))
+                                ("leads", "Заказы и черновики откликов"),
+                                ("business", "Поиск организаций по нише"))
             if name not in existing
         ]
         if additions:
@@ -198,11 +204,11 @@ async def search_command(message: Message):
     await begin_maps_search(message, argument)
 
 
-async def _order_worker(raw_request, user_id):
+async def _order_worker(worker, args, kwargs, user_id):
     usage_token = set_usage_owner(user_id)
     try:
         async with MODEL_REQUEST_SEMAPHORE:
-            return await asyncio.to_thread(run_order_search, raw_request)
+            return await asyncio.to_thread(worker, *args, **kwargs)
     finally:
         reset_usage_owner(usage_token)
 
@@ -212,6 +218,73 @@ def _order_done(user_id, task):
         ORDER_SEARCH_TASKS.pop(user_id, None)
     if not task.cancelled():
         task.exception()  # Observe even if Telegram disconnected or wait timed out.
+
+
+async def _protected_search(message, user_id, worker, *args, progress, **kwargs):
+    if not is_allowed(user_id):
+        await message.answer("Доступ к NOVA не разрешён.")
+        return None
+    if not is_private_chat(message):
+        await message.answer("Поиск доступен только в личном чате с NOVA.")
+        return None
+    if user_id in ORDER_SEARCH_TASKS:
+        await message.answer("Поиск уже идёт. Второй не запускаю.")
+        return None
+    if len(ORDER_SEARCH_TASKS) >= ORDER_SEARCH_MAX_ACTIVE:
+        await message.answer("Сейчас обрабатываю другие поиски. Попробуй через минуту.")
+        return None
+    now = time.monotonic()
+    if now - ORDER_SEARCH_LAST.get(user_id, -float("inf")) < ORDER_SEARCH_COOLDOWN:
+        await message.answer("Новый поиск можно запустить раз в минуту.")
+        return None
+    if not consume_model_request(user_id):
+        await message.answer("Слишком много запросов. Попробуй через минуту.")
+        return None
+    ORDER_SEARCH_LAST[user_id] = now
+    task = asyncio.create_task(_order_worker(worker, args, kwargs, user_id))
+    ORDER_SEARCH_TASKS[user_id] = task
+    task.add_done_callback(lambda completed: _order_done(user_id, completed))
+    await message.answer(progress)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=ORDER_SEARCH_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        await message.answer("Поиск не успел завершиться. Результат не подтверждён. Попробуй позже.")
+    except Exception as error:
+        print(f"NOVA LEADS ERROR: {type(error).__name__}", flush=True)
+        await message.answer("Не удалось закончить поиск. Попробуй позже. Сообщения заказчикам не отправлялись.")
+    return None
+
+
+async def send_order_cards(message, result):
+    if not isinstance(result, dict):
+        await answer_long_text(message, str(result), reply_markup=main_menu(), disable_link_preview=True)
+        return
+    cards = result.get("cards", [])[:10]
+    summary = str(result.get("summary", "Поиск завершён."))
+    warnings = result.get("warnings", [])
+    if warnings:
+        missing = [str(x) for x in warnings[:5] if str(x) not in summary]
+        if missing:
+            summary += "\n" + "\n".join(missing)
+    await answer_long_text(message, summary, disable_link_preview=True)
+    for i, card in enumerate(cards, 1):
+        if not isinstance(card, dict):
+            continue
+        url = verified_order_url(card.get("url"))
+        buttons = []
+        if url:
+            buttons.append([InlineKeyboardButton(text="Открыть заявку", url=url)])
+        draft = str(card.get("draft") or "").strip()
+        copy = copy_text_from_draft(draft)
+        if copy and copy == draft and 1 <= len(copy.encode("utf-16-le")) // 2 <= 256:
+            buttons.append([InlineKeyboardButton(text="Скопировать отклик", copy_text=CopyTextButton(text=copy))])
+        await answer_long_text(message, order_card_text(card, i, len(cards)),
+                              reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None,
+                              disable_link_preview=True)
+        if draft:
+            await answer_long_text(message, draft, disable_link_preview=True)
+    note = str(result.get("note") or "Перед откликом проверь исходную заявку. Никому не писал.")
+    await answer_long_text(message, note, reply_markup=main_menu(), disable_link_preview=True)
 
 
 async def offer_order_search(message, raw_request, user_id):
@@ -226,36 +299,127 @@ async def offer_order_search(message, raw_request, user_id):
     if len(raw_request) > 400 or contains_sensitive_secret(raw_request):
         await message.answer("Опиши заказ коротко, до 400 символов, без паролей и ключей API.")
         return True
-    if user_id in ORDER_SEARCH_TASKS:
-        await message.answer("Поиск уже идёт. Второй не запускаю.")
-        return True
-    if len(ORDER_SEARCH_TASKS) >= ORDER_SEARCH_MAX_ACTIVE:
-        await message.answer("Сейчас обрабатываю другие поиски. Попробуй через минуту.")
-        return True
-    now = time.monotonic()
-    if now - ORDER_SEARCH_LAST.get(user_id, -float("inf")) < ORDER_SEARCH_COOLDOWN:
-        await message.answer("Новый поиск можно запустить раз в минуту.")
-        return True
-    if not consume_model_request(user_id):
-        await message.answer("Слишком много запросов. Попробуй через минуту.")
-        return True
-
-    # No await between checking a free slot and reserving it. A timed-out thread
-    # retains its slot until it exits; retries cannot create orphaned workers.
-    ORDER_SEARCH_LAST[user_id] = now
-    task = asyncio.create_task(_order_worker(raw_request, user_id))
-    ORDER_SEARCH_TASKS[user_id] = task
-    task.add_done_callback(lambda completed: _order_done(user_id, completed))
-    await message.answer("Ищу публичные заказы и готовлю черновики. Заказчикам ничего не отправляю.")
-    try:
-        result = await asyncio.wait_for(asyncio.shield(task), timeout=ORDER_SEARCH_WAIT_SECONDS)
-    except asyncio.TimeoutError:
-        result = "Поиск не успел завершиться. Результат не подтверждён. Попробуй позже."
-    except Exception as error:
-        print(f"NOVA LEADS ERROR: {type(error).__name__}", flush=True)
-        result = "Не удалось закончить поиск. Попробуй позже. Сообщения заказчикам не отправлялись."
-    await answer_long_text(message, result, reply_markup=main_menu(), disable_link_preview=True)
+    result = await _protected_search(message, user_id, run_order_search_cards, raw_request,
+        progress="Ищу публичные заказы и готовлю черновики. Заказчикам ничего не отправляю.")
+    if result is not None:
+        await send_order_cards(message, result)
     return True
+
+
+_BUSINESS_COMMAND = re.compile(r"^/business(?:@[a-zA-Z0-9_]+)?(?=\s|$)\s*", re.I)
+_BUSINESS_SOURCES = {"2gis", "yandex", "yandex_maps", "yandex_services", "yandex_uslugi"}
+_BUSINESS_FORMAT = (
+    "Организации — это не готовые заказы. Для поиска укажи нишу, город и число от 1 до 5:\n"
+    "/business шиномонтаж | Уфа | 5\n"
+    "Яндекс Карты: /business шиномонтаж | Уфа | 5 | yandex_maps\n"
+    "Яндекс Исполнители: /business сайты | Уфа | 5 | yandex_services"
+)
+
+
+def _business_link(value):
+    if not isinstance(value, str) or len(value) > 1500 or re.search(r"[\s\\\x00-\x1f]", value):
+        return ""
+    try:
+        p = urlparse(value)
+        if p.scheme != "https" or p.username or p.password or p.port not in (443, None):
+            return ""
+        host = (p.hostname or "").lower()
+        if host in {"2gis.ru", "www.2gis.ru"} and (
+                re.fullmatch(r"/(?:[a-z0-9-]+/)?firm/\d+/?", p.path) or p.path.startswith("/search/")):
+            return value
+        if host == "dev.2gis.ru" and p.path in {"", "/"}:
+            return value
+        if (host, p.path.rstrip("/")) in {
+            ("platform.2gis.ru", "/ru"),
+            ("docs.2gis.com", "/platform-manager/demo-key"),
+            ("yandex.ru", "/dev/tariffs/doc/ru/geosearch/terms"),
+            ("yandex.ru", "/support/uslugi-masters/ru/orders"),
+            ("uslugi.yandex.ru", ""),
+        }:
+            return value
+        if host in {"yandex.ru", "www.yandex.ru"} and (p.path == "/maps/" or p.path == "/maps"):
+            return value
+    except (ValueError, UnicodeError):
+        pass
+    return ""
+
+
+async def send_business_cards(message, result):
+    cards = result.get("cards", [])[:5]
+    await message.answer("Организации, не заказы. Отсутствие сайта в карточке не доказывает, что его нет.",
+                         disable_web_page_preview=True)
+    for i, card in enumerate(cards, 1):
+        if not isinstance(card, dict):
+            continue
+        rows = []
+        link = _business_link(card.get("url"))
+        if link:
+            rows.append([InlineKeyboardButton(text="Открыть организацию", url=link)])
+        attribution = _business_link(card.get("attribution_url"))
+        if attribution:
+            rows.append([InlineKeyboardButton(text="Источник: 2ГИС", url=attribution)])
+        # Directory results remain display-only: no outreach, copying of drafts,
+        # exporting, or transmission to a model.
+        await answer_long_text(message, business_card_text(card, i, len(cards)),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None,
+            disable_link_preview=True)
+    buttons = []
+    for item in result.get("manual_links", [])[:5]:
+        if not isinstance(item, dict):
+            continue
+        link = _business_link(item.get("url"))
+        if link:
+            buttons.append([InlineKeyboardButton(text=str(item.get("label") or "Открыть источник")[:60], url=link)])
+    await answer_long_text(message, result.get("note") or "Проверь данные в исходной карточке.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else main_menu(),
+        disable_link_preview=True)
+
+
+async def offer_business_search(message, raw_request, user_id):
+    match = _BUSINESS_COMMAND.match(raw_request.strip())
+    if not match:
+        return False
+    if not is_allowed(user_id):
+        await message.answer("Доступ к NOVA не разрешён.")
+        return True
+    if not is_private_chat(message):
+        await message.answer("Поиск доступен только в личном чате с NOVA.")
+        return True
+    if len(raw_request) > 300 or contains_sensitive_secret(raw_request):
+        await message.answer("Укажи нишу и город, без личных контактов и ключей.")
+        return True
+    args = raw_request.strip()[match.end():].strip()
+    if not args:
+        await message.answer(_BUSINESS_FORMAT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="2ГИС", callback_data="business_2gis")],
+            [InlineKeyboardButton(text="Яндекс Карты", callback_data="business_yandex")],
+            [InlineKeyboardButton(text="Яндекс Исполнители", callback_data="business_performers")],
+        ]))
+        return True
+    parts = [piece.strip() for piece in args.split("|")]
+    if len(parts) not in (3, 4):
+        await message.answer(_BUSINESS_FORMAT)
+        return True
+    niche, city, count = parts[:3]
+    source = parts[3].lower() if len(parts) == 4 else "2gis"
+    if (not niche or not city or len(niche) > 80 or len(city) > 80
+            or not re.fullmatch(r"[1-5]", count) or source not in _BUSINESS_SOURCES
+            or re.search(r"https?://|@|[\d() +.-]{9,}", niche + " " + city)):
+        await message.answer(_BUSINESS_FORMAT)
+        return True
+    result = await _protected_search(message, user_id, find_business_candidates,
+        niche, city, count=int(count), source=source, missing_site=True,
+        progress="Проверяю доступные официальные источники организаций…")
+    if result is not None:
+        await send_business_cards(message, result)
+    return True
+
+
+@dp.message(Command("business"))
+async def business_command(message: Message):
+    user_id = message.from_user.id if message.from_user else None
+    parts = (message.text or "").split(maxsplit=1)
+    await offer_business_search(message, "/business" + (" " + parts[1] if len(parts) == 2 else ""), user_id)
 
 
 @dp.message(Command("leads"))
@@ -635,6 +799,20 @@ async def menu_handler(callback: CallbackQuery):
         return
 
     action = callback.data
+    if action in {"business", "business_2gis", "business_yandex", "business_performers"}:
+        if not callback.message or not is_private_chat(callback.message):
+            await callback.answer("Поиск компаний доступен только в личном чате.", show_alert=True)
+            return
+        await callback.answer()
+        if action == "business":
+            await offer_business_search(callback.message, "/business", callback.from_user.id)
+        else:
+            example = {"business_2gis": "/business шиномонтаж | Уфа | 5",
+                       "business_yandex": "/business шиномонтаж | Уфа | 5 | yandex_maps",
+                       "business_performers": "/business сайты | Уфа | 5 | yandex_services"}[action]
+            await callback.message.answer(f"Укажи свою нишу и город, например:\n{example}")
+        return
+
     if action == "leads":
         if not callback.message or not is_private_chat(callback.message):
             await callback.answer("Найти заказы можно в личном чате с NOVA.", show_alert=True)
@@ -819,6 +997,7 @@ async def menu_handler(callback: CallbackQuery):
             "выключи историю — прекратить сохранение диалога\n"
             "забудь <точный текст> — удалить заметку\n"
             "/leads — найти публичные заказы и подготовить отклики\n"
+            "/business — поиск организаций по нише и городу\n"
             "/search — карточки организаций на Яндекс Картах и 2ГИС\n"
             "Формат: салон красоты | Уфа | 20\n"
             "удали мою историю — запросить удаление заметок и истории\n"
@@ -891,6 +1070,8 @@ async def handle_web_app_data(message: Message):
         await message.answer("Запрос должен содержать от 1 до 2000 символов.")
         return
 
+    if await offer_business_search(message, prompt.strip(), message.from_user.id):
+        return
     if await offer_order_search(message, prompt.strip(), message.from_user.id):
         return
     if await offer_memory_clear(message, prompt.strip(), message.from_user.id):
@@ -932,6 +1113,8 @@ async def handle_message(message: Message):
         await process_maps_search(message, message.text.strip())
         return
 
+    if await offer_business_search(message, message.text.strip(), message.from_user.id):
+        return
     if await offer_order_search(message, message.text.strip(), message.from_user.id):
         return
 
@@ -960,6 +1143,7 @@ async def handle_message(message: Message):
             "включи историю / выключи историю — управление контекстом диалогов\n"
             "забудь <точный текст> — удалить заметку\n"
             "/leads — найти публичные заказы и подготовить отклики\n"
+            "/business — поиск организаций по нише и городу\n"
             "/search — карточки организаций на Яндекс Картах и 2ГИС\n"
             "Формат: салон красоты | Уфа | 20\n"
             "управление компьютером — доступные действия и подтверждение"

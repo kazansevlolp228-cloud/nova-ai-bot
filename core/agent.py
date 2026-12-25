@@ -345,6 +345,8 @@ class NovaAgent:
             status = error.response.status_code
             if status in {401, 403}:
                 return "Сервис модели не принял ключ API. Проверь переменные NOVA_MODEL_API_KEY и URL."
+            if status == 402:
+                return "Провайдер ИИ отклонил запрос из-за оплаты или баланса (HTTP 402). Проверь состояние тарифа у провайдера; NOVA ничего не оплачивает автоматически."
             if status == 429:
                 return "У сервиса модели закончился лимит запросов. Попробуй позже."
             if status >= 500:

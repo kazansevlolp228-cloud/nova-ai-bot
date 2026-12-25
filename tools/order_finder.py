@@ -206,7 +206,7 @@ def _specific_terms(query):
             and not t.startswith(("клиент", "заказ", "разработ", "программист", "исполнител"))][:8]
 
 
-def qualify_orders(candidates, query="", limit=DEFAULT_LIMIT, *, today=None):
+def qualify_orders(candidates, query="", limit=DEFAULT_LIMIT, *, today=None, confirmed_only=False):
     """Filter supplied metadata; dates and evidence are never inferred from when we searched."""
     today = today or datetime.now(_PUBLISHER_TZ).date()  # publisher local calendar
     wanted = set(_TOPICS) if query == DEFAULT_TOPIC else _tags(query)
@@ -228,7 +228,7 @@ def qualify_orders(candidates, query="", limit=DEFAULT_LIMIT, *, today=None):
                           and c.get("status_basis") == "publisher_catalog" and deadline is not None
                           and deadline >= today)
         tags = _development_tags(title, excerpt, publisher_call)
-        if (not title or not tags or (wanted and not tags & wanted)
+        if ((confirmed_only and not is_open) or not title or not tags or (wanted and not tags & wanted)
                 or any(stem not in summary.lower() for stem in specific)
                 or _EXCLUDE.search(summary)
                 or str(c.get("status", "")).lower() in {"closed", "archived", "cancelled", "completed"}
@@ -251,45 +251,132 @@ def qualify_orders(candidates, query="", limit=DEFAULT_LIMIT, *, today=None):
                              source=parts.hostname.removeprefix("www."), published_at=day.isoformat(),
                              deadline=deadline.isoformat() if deadline else "",
                              eligibility=_clean(c.get("eligibility"), 180),
+                             budget=_budget(c.get("budget"), is_open and c.get("budget_source") == "publisher"),
                              status="open" if is_open else "unknown"))
     selected.sort(key=lambda c: (c["status"] == "open", c["published_at"]), reverse=True)
     return selected[:max(0, min(int(limit), MAX_LIMIT))]
 
 
-def run_order_search(raw: str) -> str:
-    """Private, read-only result: source evidence and separate draft, never sends an outreach."""
+def _budget(value, verified):
+    """Only publisher-stated budget; never estimate a price from a title."""
+    unknown = "Не указан; нужна оценка после уточнения ТЗ."
+    if not verified or not isinstance(value, str):
+        return unknown
+    money = _clean(value, 95)
+    if re.fullmatch(r"(?:по договор[её]нности|договорная(?: цена| стоимость)?|договорной(?: бюджет)?)", money, re.I):
+        return "В объявлении: " + money
+    if not re.fullmatch(
+        r"(?:(?:бюджет:|от|до|около) )?[\d ]{1,15}(?:[.,]\d{1,2})?"
+        r"(?:(?:[–—-]| до ) *[\d ]{1,15}(?:[.,]\d{1,2})?)? *(?:₽|руб(?:\.|лей)?|RUB|USD|EUR|\$|€)",
+        money, re.I,
+    ):
+        return unknown
+    return "Указан в объявлении: " + money
+
+
+def _card_analysis(lead):
+    """Explicit task scope, followed by proposed actions and conditional value."""
+    evidence = lead["evidence"].rstrip(".;: ")
+    source_text = (lead["title"] + " " + lead["excerpt"]).casefold()
+    problem = f"Что просит заказчик (по объявлению): «{evidence}». Необходимость других изменений не установлена."
+    tags = _tags(source_text)
+    if re.search(r"прокат|аренд[аыу]", source_text) and "web" in tags:
+        solution = ("Предложение: согласовать каталог, параметры аренды и сценарий бронирования; "
+                    "после этого сделать сайт и необходимые интерфейсы.")
+        value = "Может упростить выбор, бронирование и обработку заявок на аренду."
+    elif "calc" in tags:
+        tasks = ["выяснить исходные данные и правила расчёта",
+                 "проверить прототип калькулятора на примерах заказчика"]
+        if re.search(r"кабинет", source_text):
+            tasks.append("согласовать сценарии кабинетов и доступ пользователей")
+        if re.search(r"(?:смс|\bsms\b)", source_text):
+            tasks.append("уточнить назначение СМС-модуля")
+        solution = "Предложение: " + "; ".join(tasks) + "."
+        value = "Может сократить ручные расчёты; точность зависит от согласованных формул."
+    elif "bot" in tags:
+        solution = "Предложение: уточнить сценарии диалога, действия бота и необходимые интеграции, затем собрать прототип."
+        value = "Может упростить повторяющиеся действия и обработку типовых запросов."
+    elif "auto" in tags:
+        solution = ("Предложение: описать текущий процесс, источник данных и правила исключений, "
+                    "проверить небольшую автоматизацию на примерах.")
+        value = "Может уменьшить объём ручной работы в согласованном процессе."
+    else:
+        solution = ("Предложение: уточнить страницы, пользовательские действия, содержание и технические требования; "
+                    "затем подготовить прототип интерфейса.")
+        value = "Может сделать заказанный продукт понятнее пользователям; результат проверяется на реальных сценариях."
+    return problem, solution, value
+
+
+_NO_SEND = "Никому не писал. Перед откликом проверь условия участия на странице заказа."
+_LOCAL_DRAFT_PREFIX = "Черновик без ИИ, по тексту заявки:\n"
+
+
+def _split_draft(value):
+    """Separate the status label from the full copy-ready draft."""
+    draft = value.strip()[:850] if isinstance(value, str) else ""
+    if draft.startswith(_LOCAL_DRAFT_PREFIX):
+        return draft[len(_LOCAL_DRAFT_PREFIX):].strip(), "Черновик без ИИ, по тексту заявки"
+    if draft.startswith("Черновик отклика:\n"):
+        draft = draft[len("Черновик отклика:\n"):].strip()
+    return (draft, "Черновик отклика") if draft else ("", "Черновик недоступен")
+
+
+def _run_cards(raw, *, confirmed_only):
+    result = {"summary": "", "cards": [], "note": _NO_SEND, "warnings": []}
     try:
         count, phrase = _parse(raw)
     except ValueError as exc:
-        return str(exc)
+        result.update(summary=str(exc), note="")
+        return result
     try:
         candidates = search_order_candidates(phrase, limit=min(30, max(16, 3 * count)))
     except RuntimeError as err:
-        # Only explicitly safe human-readable messages supplied by the source adapter.
         public = getattr(err, "user_message", "")
-        return public if isinstance(public, str) and public else "Поиск заказов не выполнен: источник недоступен. Попробуй позже."
+        result["summary"] = public if isinstance(public, str) and public else "Поиск заказов не выполнен: источник недоступен. Попробуй позже."
+        result["note"] = ""
+        return result
     warnings = [w[:240] for w in getattr(candidates, "warnings", ()) if isinstance(w, str) and w.strip()][:3]
     partial = ("\nЧасть источников недоступна: " + " ".join(warnings)) if warnings else ""
-    qualifies = qualify_orders(candidates, phrase, count)
+    result["warnings"] = warnings
+    qualifies = qualify_orders(candidates, phrase, count, confirmed_only=confirmed_only)
     if not qualifies:
-        return (f"По теме «{phrase}» за последние {WINDOW_DAYS} дней подходящих публичных заказов не нашлось. "
-                "Объявления без даты, закрытые проекты и предложения самих исполнителей не включены. "
-                "Попробуй другую тему, например /leads 5 сайты." + partial)
+        detail = " с подтверждённым приёмом откликов" if confirmed_only else ""
+        result["summary"] = (
+            f"По теме «{phrase}» за последние {WINDOW_DAYS} дней подходящих публичных заказов{detail} не нашлось. "
+            "Объявления без даты, закрытые проекты и предложения самих исполнителей не включены. "
+            "Попробуй другую тему, например /leads 5 сайты." + partial
+        )
+        result["note"] = ""
+        return result
     drafts = generate_order_drafts(phrase, qualifies)
-    result = [f"По теме «{phrase}»: {len(qualifies)} из {count} запрошенных. Окно поиска: {WINDOW_DAYS} дней.{partial}"]
+    result["summary"] = f"По теме «{phrase}»: {len(qualifies)} из {count} запрошенных. Окно поиска: {WINDOW_DAYS} дней.{partial}"
     for idx, lead in enumerate(qualifies):
-        status = "приём откликов подтверждён источником" if lead["status"] == "open" else "проверь, ещё ли принимают отклики"
-        draft = drafts[idx] if idx < len(drafts) and isinstance(drafts[idx], str) else ""
+        status_label = "приём откликов подтверждён источником" if lead["status"] == "open" else "проверь, ещё ли принимают отклики"
+        draft, draft_label = _split_draft(drafts[idx] if idx < len(drafts) else "")
+        problem, solution, value = _card_analysis(lead)
+        result["cards"].append(dict(lead, status_label=status_label, draft=draft, draft_label=draft_label,
+                                    problem=problem, solution=solution, value=value))
+    return result
+
+
+def run_order_search_cards(raw: str) -> dict:
+    """Detailed grounded cards only for confirmed open, public project requests."""
+    return _run_cards(raw, confirmed_only=True)
+
+
+def run_order_search(raw: str) -> str:
+    """Legacy text interface. Explicit unverified orders remain clearly marked."""
+    found = _run_cards(raw, confirmed_only=False)
+    result = [found["summary"]]
+    for idx, lead in enumerate(found["cards"]):
         details = ""
         if lead["deadline"]:
             details += f"Срок приёма: {lead['deadline']}\n"
         if lead["eligibility"]:
             details += f"Условия участия: {lead['eligibility']}\n"
-        draft = draft.strip()[:850]
-        if draft and not draft.startswith("Черновик"):
-            draft = "Черновик отклика:\n" + draft
-        result.append(f"{idx+1}. {lead['title']}\nОпубликовано: {lead['published_at']} · {status}\n"
+        result.append(f"{idx+1}. {lead['title']}\nОпубликовано: {lead['published_at']} · {lead['status_label']}\n"
                       f"{details}Из запроса: «{lead['evidence']}»\nИсточник: {lead['url']}\n"
-                      + (draft or "Черновик недоступен."))
-    result.append("Никому не писал. Перед откликом проверь условия участия на странице заказа.")
+                      + (lead["draft_label"] + ":\n" + lead["draft"] if lead["draft"] else "Черновик недоступен."))
+    if found["note"]:
+        result.append(found["note"])
     return "\n\n".join(result)

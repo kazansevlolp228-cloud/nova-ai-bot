@@ -210,7 +210,7 @@ class TelegramRoutes(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.stack.close)
         b = self.botmod
         self.stack.enter_context(patch.object(b, "ALLOWED_USER_IDS", frozenset({_FAKE_ID})))
-        self.lookup = self.stack.enter_context(patch.object(b, "run_order_search", return_value="Тестовый черновик, не отправлен"))
+        self.lookup = self.stack.enter_context(patch.object(b, "run_order_search_cards", return_value={"summary":"Тестовый черновик, не отправлен","cards":[],"note":"Никому не писал."}))
         self.stack.enter_context(patch.object(b.bot, "send_message", new=AsyncMock(side_effect=AssertionError("unexpected outgoing message"))))
         b.ORDER_SEARCH_LAST.clear()
         b.MODEL_REQUEST_TIMES.clear()
@@ -243,7 +243,7 @@ class TelegramRoutes(unittest.IsolatedAsyncioTestCase):
             msg.answer.assert_awaited()
         self.lookup.assert_not_called()
 
-    async def test_real_dispatcher_to_two_messages_to_the_caller_only(self):
+    async def test_real_dispatcher_sends_cards_to_the_caller_only(self):
         """Actual aiogram route + search qualification + fallback. Offline fake transport."""
         from aiogram import Bot
         from aiogram.client.session.base import BaseSession
@@ -272,17 +272,22 @@ class TelegramRoutes(unittest.IsolatedAsyncioTestCase):
             "from":{"id":_FAKE_ID, "is_bot":False,"first_name":"Тест"},
             "text":in_text, "entities":[{"type":"bot_command","offset":0,"length":6}]}},
             context={"bot":telegram})
-        fresh = order()
-        with patch.object(self.botmod, "run_order_search", finder.run_order_search), \
+        fresh = order(url="https://freelance.ru/task/view/18677",
+                      source_verified=True, status="open", status_basis="publisher_catalog")
+        with patch.object(self.botmod, "run_order_search_cards", finder.run_order_search_cards), \
              patch.object(finder, "search_order_candidates", return_value=[fresh,order(90901,age=365)]) as source, \
              patch.object(order_drafts.cfg,"ZVENO_KEY_MISSING",True):
             await self.botmod.dp.feed_update(telegram, update)
         source.assert_called_once()
-        self.assertEqual(len(outgoing), 2)
-        self.assertIn(fresh["url"], outgoing[-1].text)
-        self.assertIn("1 из 2", outgoing[-1].text)
-        self.assertIn("без ИИ", outgoing[-1].text)
-        self.assertIn("Никому не писал", outgoing[-1].text)
+        self.assertGreaterEqual(len(outgoing), 4)
+        texts = "\n".join(msg.text for msg in outgoing)
+        buttons = [button for msg in outgoing if msg.reply_markup
+                   for row in msg.reply_markup.inline_keyboard for button in row]
+        self.assertTrue(any(button.url == fresh["url"] for button in buttons))
+        self.assertIn("1 из 2", texts)
+        self.assertIn("без ИИ", texts)
+        self.assertIn("Никому не писал", texts)
+        self.assertTrue(any(button.copy_text for button in buttons))
 
     async def test_cooldown_does_not_repeat_network_work(self):
         m = incoming("/leads")
