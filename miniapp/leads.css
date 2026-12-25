@@ -83,3 +83,7 @@
 .lead-source-item p{margin:0;color:#706679;font-size:11px;line-height:1.5}
 .lead-source-item .lead-manual-link{padding:9px;min-height:36px;font-size:11px;line-height:17px}
 .lead-source-current{font-size:11px;font-weight:650;color:#5140ae;line-height:1.45}
+.lead-history-export:disabled{opacity:.5;cursor:default}
+.lead-history-export{font-size:12px}
+#lead-history-export-status:empty,#lead-history-export-fallback:empty{display:none}
+#lead-history-export-fallback textarea{width:100%;min-height:110px;box-sizing:border-box;font:inherit;font-size:13px;border:1px solid #e8dfd3;border-radius:10px;padding:10px;overflow-wrap:anywhere}

@@ -6,7 +6,7 @@
   const manual=$("lead-manual-draft"), pasted=$("lead-pasted-request");
   let active=null, seq=0, cooldown=0;
   let sourceConfig=null, sourceBusy=false, sourceCheckedAt=0;
-  let historyBusy=false, historyTimer=null, openSavedId="", historyPollUntil=0;
+  let historyBusy=false, historyTimer=null, openSavedId="", historyPollUntil=0, exportableHistory=[];
   const mode=()=>form.querySelector('input[name="lead-kind"]:checked')?.value||"business";
   const clean=(v,n=1000)=>typeof v==="string"?v.trim().slice(0,n):"";
   function elem(tag,cls,value) {const e=document.createElement(tag);if(cls)e.className=cls;if(value)e.textContent=value;return e;}
@@ -127,18 +127,97 @@
     const base=endpoint();if(!base)return "";
     try{return new URL("/api/leads/history",base).href;}catch{return "";}
   }
+  function verifiedSearchTime(value){
+    const text=clean(value,60);
+    if(!/(?:Z|[+-]\d{2}:\d{2})$/i.test(text))return null;
+    const when=Date.parse(text);
+    return Number.isFinite(when)?new Date(when):null;
+  }
+  function displaySearchTime(value){
+    const date=verifiedSearchTime(value);if(!date)return "Время поиска не подтверждено";
+    try{
+      return new Intl.DateTimeFormat("ru-RU",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",timeZoneName:"shortOffset"}).format(date);
+    }catch{return date.toISOString()+" (UTC)";}
+  }
+  function exportText(value,limit=900){
+    const text=clean(value,limit);
+    // Export only already-saved public project facts and drafts, with any
+    // direct contact or credential-like contents redacted as a precaution.
+    return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g,"")
+      .replace(/[^\s]*[\w.+%-]+@[\w.-]+\.[a-zа-я]{2,}|(?<![\w])@[\w]{2,}|(?:https?:\/\/|www\.|t\.me\/)[^\s]+/giu,"[контакт или ссылка скрыты]")
+      .replace(/(?<!\d)\+?\d(?:[ ().-]*\d){9,14}(?!\d)/g,"[номер скрыт]")
+      .replace(/^(?:.*(?:api[_ -]?key|токен|парол[ьяе]|bearer|secret key).*)$/gimu,"[строка с возможным секретом скрыта]")
+      .trim();
+  }
+  function savedOrders(entry){
+    return entry?.status==="done"&&Array.isArray(entry.result?.cards)
+      ? entry.result.cards.slice(0,10).filter(card=>card?.status==="open"&&safeLink(card.url,"orders")&&clean(card.title,180))
+      : [];
+  }
+  function makeHistoryText(entries){
+    const lines=["NOVA • сохранённые публичные заявки и черновики","Статус открыт на момент сохранённого поиска; перед ручным откликом проверь исходное объявление.","Время поиска ниже указано в UTC. NOVA не отправляет сообщения заказчикам.",""];
+    let projects=0;
+    for(const entry of entries.slice(0,20)){
+      const cards=savedOrders(entry);if(!cards.length)continue;
+      const date=verifiedSearchTime(entry.created_at);
+      lines.push("— Поиск: "+(date?date.toISOString()+" (UTC)":"время не подтверждено"),"");
+      for(const card of cards){
+        const url=safeLink(card.url,"orders");if(!url)continue;
+        projects++;
+        lines.push(projects+". "+exportText(card.title,180),"Состояние: на момент поиска отклики принимались.","Источник: "+url);
+        for(const [label,value] of [["Опубликовано",card.published_at],["Срок приёма откликов",card.deadline],["Что указано в заявке",card.evidence||card.excerpt],["Задача",card.problem],["Возможное решение",card.solution],["Бюджет",card.budget],["Условия участия",card.eligibility],["Черновик для проверки",card.draft]]){
+          const line=exportText(value);if(line)lines.push(label+": "+line);
+        }
+        lines.push("");
+      }
+    }
+    return projects?lines.join("\n"):"";
+  }
+  function syncExport(entries){
+    exportableHistory=entries.slice(0,20).filter(entry=>savedOrders(entry).length>0);
+    const button=$("lead-history-export");if(button)button.disabled=!exportableHistory.length;
+    // Keep an explicitly opened manual-copy fallback usable through background
+    // history refreshes. Clear it if there is no authorized saved data.
+    if(!exportableHistory.length){
+      const fallback=$("lead-history-export-fallback");if(fallback)fallback.replaceChildren();
+      const status=$("lead-history-export-status");if(status)status.textContent="";
+    }
+  }
+  function exportSavedHistory(entries){
+    const status=$("lead-history-export-status"),fallback=$("lead-history-export-fallback");
+    const text=makeHistoryText(entries);
+    if(fallback)fallback.replaceChildren();
+    if(!text){if(status)status.textContent="Нет сохранённых публичных заказов для экспорта.";return;}
+    try{
+      // Explicitly initiated Blob download; no network, cache, storage or new
+      // search. Never add initData, account identifiers or request IDs.
+      const blob=new Blob(["\ufeff"+text],{type:"text/plain;charset=utf-8"});
+      const anchor=elem("a","","");
+      if(!("download" in anchor)||typeof URL.createObjectURL!=="function")throw Error("unsupported");
+      const url=URL.createObjectURL(blob);
+      anchor.href=url;anchor.download=entries.length>1?"nova-orders-history.txt":"nova-orders.txt";
+      document.body.appendChild(anchor);anchor.click();anchor.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),30000);
+      if(status)status.textContent="TXT подготовлен. Если браузер поддерживает загрузку, файл появится в загрузках.";
+    }catch{
+      if(status)status.textContent="Встроенный браузер не смог скачать TXT. Можно скопировать весь текст вручную.";
+      if(fallback){const preview=elem("textarea","","");preview.value=text;preview.readOnly=true;preview.setAttribute("aria-label","Текст экспорта истории");const copy=elem("button","lead-manual-link","Скопировать весь текст");copy.type="button";copy.onclick=()=>copyDraft(text,copy);fallback.append(preview,copy);}
+    }
+  }
+  $("lead-history-export")?.addEventListener("click",()=>exportSavedHistory(exportableHistory));
+
   function showHistory(data){
     const list=$("lead-history-list"),hint=$("lead-history-status");if(!list||!hint)return;
     list.replaceChildren();let running=false;
     const history=Array.isArray(data.history)?data.history.slice(0,20):[];
+    syncExport(history);
     hint.textContent=history.length?(clean(data.note,350)||"Недавние результаты, доступные в твоём аккаунте."):"История заказов пока пуста.";
     for(const entry of history){
       if(!entry||typeof entry.search_id!=="string"||!["running","done","failed","interrupted"].includes(entry.status))continue;
       if(entry.status==="running"||entry.delivery_state==="pending")running=true;
       const title=clean(entry.result?.summary,150)||"Поиск публичных заказов";
       const item=elem("article","lead-history-item");
-      const date=clean(entry.created_at,50),when=Date.parse(date);
-      const dateLabel=Number.isFinite(when)?new Date(when).toLocaleString("ru-RU"):"";
+      const dateLabel=displaySearchTime(entry.created_at);
       const label={running:"Выполняется",done:"Сохранено",failed:"Не завершён",interrupted:"Прерван"}[entry.status];
       item.append(elem("b","",title),elem("small","",[dateLabel,label,deliveryText(entry.delivery_state)].filter(Boolean).join(" · ")));
       if(entry.status==="done"&&entry.result&&Array.isArray(entry.result.cards)){
@@ -150,6 +229,7 @@
           render(entry.result,"orders",true);delivery({history_saved:true,delivery_state:entry.delivery_state},"orders");
           results.scrollIntoView?.({behavior:"smooth",block:"start"});
         };item.append(button);
+        if(savedOrders(entry).length){const download=elem("button","","Скачать этот поиск .txt");download.type="button";download.onclick=()=>exportSavedHistory([entry]);item.append(download);}
       }
       list.append(item);
       if(openSavedId===entry.search_id&&entry.status==="done"&&entry.result)delivery({history_saved:true,delivery_state:entry.delivery_state},"orders");
@@ -164,12 +244,15 @@
   async function refreshHistory(){
     const hint=$("lead-history-status");if(!hint||historyBusy)return;
     const init=typeof tg?.initData==="string"?tg.initData:"",url=historyEndpoint();
-    if(!init){hint.textContent="Войди через кнопку поиска NOVA в Telegram, чтобы восстановить историю.";return;}
-    if(!url){hint.textContent="Сервер истории пока не настроен.";return;}
+    if(!init){syncExport([]);$("lead-history-list")?.replaceChildren();hint.textContent="Войди через кнопку поиска NOVA в Telegram, чтобы восстановить историю.";return;}
+    if(!url){syncExport([]);$("lead-history-list")?.replaceChildren();hint.textContent="Сервер истории пока не настроен.";return;}
     historyBusy=true;const c=new AbortController(),timer=setTimeout(()=>c.abort(),15000);
     try{
       const response=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({init_data:init}),credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"no-referrer",signal:c.signal});
-      if(!response.ok){hint.textContent=response.status===401?"Открой Mini App заново из Telegram.":response.status===403?"История недоступна для этого аккаунта.":"Не удалось обновить историю. Попробуй позже.";return;}
+      if(!response.ok){
+        if(response.status===401||response.status===403){syncExport([]);$("lead-history-list")?.replaceChildren();}
+        hint.textContent=response.status===401?"Открой Mini App заново из Telegram.":response.status===403?"История недоступна для этого аккаунта.":"Не удалось обновить историю. Попробуй позже.";return;
+      }
       const data=await response.json();if(!data||!Array.isArray(data.history))throw new Error("invalid history");
       const running=showHistory(data);
       if(running&&!historyPollUntil)historyPollUntil=Date.now()+120000;

@@ -40,6 +40,7 @@ from tools.business_sources import find_business_candidates
 from core.mini_api import MiniApiError, create_mini_api
 from core.lead_history import LeadHistory
 from tools.pdf_extract import BoundedPdfBuffer, MAX_BYTES as PDF_MAX_BYTES, PdfInputError, extract_pdf_text
+from tools.attachment_help import unsupported_attachment_reply
 from tools.maps_search import find_map_cards, parse_map_search_request
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -1084,7 +1085,7 @@ async def menu_handler(callback: CallbackQuery):
         response = (
             "ℹ️ Команды NOVA AI\n\n"
             "/start — главное меню\n"
-            "PDF до 5 МБ — извлекаю доступный текст локально; длинный текст отправлю TXT. Скан и фото пока не распознаю (OCR не подключён).\n"
+            "PDF до 5 МБ — извлекаю доступный текст локально; длинный текст отправлю TXT. Скан и фото пока не распознаю (OCR не подключён); аудио и видео не расшифровываю.\n"
             "память — показать сохранённые факты\n"
             "запомни ... — сохранить личную заметку\n"
             "включи историю — сохранять последние сообщения для контекста\n"
@@ -1244,8 +1245,14 @@ async def handle_pdf_document(message: Message):
     document = message.document
     filename = (document.file_name or "").casefold()
     mime = (document.mime_type or "").casefold()
-    if not (filename.endswith(".pdf") or mime == "application/pdf"):
-        await message.answer("Пока читаю только PDF с текстовым слоем. Фото, сканы и голосовые не распознаю. Если текст в PDF можно выделить и скопировать, отправь его файлом.")
+    # Extension-only fallback is appropriate when Telegram did not supply a
+    # specific MIME type. An image/audio/other document merely named .pdf
+    # must not trigger a content download as if it were a supported PDF.
+    is_pdf = mime in {"application/pdf", "application/x-pdf"} or (
+        mime in {"", "application/octet-stream"} and filename.endswith(".pdf")
+    )
+    if not is_pdf:
+        await message.answer(unsupported_attachment_reply(message))
         return
     if not isinstance(document.file_size, int) or not 1 <= document.file_size <= PDF_MAX_BYTES:
         await message.answer("Пришли PDF размером до 5 МБ.")
@@ -1272,7 +1279,10 @@ async def handle_message(message: Message):
         return
 
     if not message.text:
-        await message.answer("Отправь текст или PDF с текстовым слоем до 5 МБ. Фото и сканы пока не распознаю: OCR не подключён.")
+        if not is_private_chat(message):
+            await message.answer("С вложениями помогу только в личном чате с NOVA. Фото, голосовые и видео пока не распознаю.")
+            return
+        await message.answer(unsupported_attachment_reply(message))
         return
 
     text = message.text.strip().lower()
@@ -1314,7 +1324,7 @@ async def handle_message(message: Message):
         response = (
             "ℹ️ Команды NOVA AI\n\n"
             "/start — главное меню\n"
-            "PDF до 5 МБ — извлекаю доступный текст локально; длинный текст отправлю TXT. Скан и фото пока не распознаю (OCR не подключён).\n"
+            "PDF до 5 МБ — извлекаю доступный текст локально; длинный текст отправлю TXT. Скан и фото пока не распознаю (OCR не подключён); аудио и видео не расшифровываю.\n"
             "память — показать сохранённые факты\n"
             "запомни ... — сохранить личную заметку\n"
             "включи историю / выключи историю — управление контекстом диалогов\n"
