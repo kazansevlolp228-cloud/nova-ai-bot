@@ -6,15 +6,19 @@ messages, recipient contacts, arbitrary URLs, or key exposure.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import re
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from aiohttp import web
+
+from core.lead_history import request_digest, stored_order_result
 
 AUTH_MAX_AGE = 3600
 AUTH_CLOCK_SKEW = 60
@@ -254,12 +258,13 @@ def _mount_public_miniapp(app):
         app.router.add_get("/miniapp/" + filename, serve_entry(filename))
 
 
-def create_mini_api(token, allowed_user_ids, mini_app_url, search):
+def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=None, deliver=None):
     """Build the dedicated API; search is async (user_id, kind, payload)."""
     if not isinstance(token, str) or not token or not allowed_user_ids:
         raise ValueError("Mini App API requires configured Telegram access")
     origin = _app_origin(mini_app_url)
     allowlist = frozenset(allowed_user_ids)
+    jobs = set()
 
     def json_reply(data, *, status=200):
         return web.json_response(data, status=status, headers={
@@ -271,7 +276,7 @@ def create_mini_api(token, allowed_user_ids, mini_app_url, search):
 
     @web.middleware
     async def origin_guard(request, handler):
-        if request.path != "/api/leads":
+        if request.path not in ("/api/leads", "/api/leads/history"):
             # The bundled HTML/assets contain no authenticated data. The
             # strict CORS gate only protects the signed API.
             return await handler(request)
@@ -299,39 +304,162 @@ def create_mini_api(token, allowed_user_ids, mini_app_url, search):
             "Vary": "Origin",
         })
 
+    async def read_authenticated(request):
+        if request.query_string or request.content_type != "application/json":
+            raise MiniApiError(400, "invalid_body", "Отправь JSON в теле запроса.")
+        try:
+            payload = await request.json()
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            raise MiniApiError(400, "invalid_body", "Неверный формат запроса.") from None
+        if not isinstance(payload, dict):
+            raise MiniApiError(400, "invalid_body", "Неверный формат запроса.")
+        try:
+            user_id = telegram_user_id(payload.get("init_data"), token)
+        except ValueError:
+            raise MiniApiError(401, "invalid_auth", "Перезапусти Mini App из Telegram, чтобы продолжить.") from None
+        if user_id not in allowlist:
+            raise MiniApiError(403, "forbidden", "Доступ к NOVA не разрешён.")
+        return user_id, payload
+
+    def reply_error(error):
+        if isinstance(error, web.HTTPRequestEntityTooLarge):
+            return json_reply({"error": "Запрос слишком длинный.", "code": "too_large"}, status=413)
+        if isinstance(error, MiniApiError):
+            return json_reply({"error": error.public_message, "code": error.code}, status=error.status)
+        return json_reply({"error": "Поиск временно недоступен. Попробуй позже.", "code": "unavailable"}, status=503)
+
+    def job_id(value):
+        if value is None:
+            return str(uuid.uuid4())
+        if not isinstance(value, str) or len(value) != 36:
+            raise MiniApiError(400, "invalid_request_id", "Неверный идентификатор поиска.")
+        try:
+            parsed = uuid.UUID(value)
+            if parsed.version != 4 or str(parsed) != value.lower():
+                raise ValueError
+            return str(parsed)
+        except ValueError:
+            raise MiniApiError(400, "invalid_request_id", "Неверный идентификатор поиска.") from None
+
+    def row_reply(row):
+        if not row:
+            raise MiniApiError(409, "history_expired", "Этот поиск уже недоступен в истории. Запусти новый вручную.")
+        if row["status"] == "running":
+            return json_reply({"status": "running", "search_id": row["search_id"],
+                               "created_at": row["created_at"]}, status=202)
+        if row["status"] != "done":
+            raise MiniApiError(503, "search_failed", "Этот поиск не завершён. Можно запустить новый вручную.")
+        if not row["result"]:
+            raise MiniApiError(409, "history_expired", "Этот результат уже вышел из истории. Запусти новый вручную.")
+        return json_reply(dict(row["result"], search_id=row["search_id"],
+                               created_at=row["created_at"], delivery_state=row["delivery_state"],
+                               history_saved=True))
+
+    async def run_saved_search(user_id, search_id, params):
+        try:
+            data = await search(user_id, "orders", params)
+            result = stored_order_result(_safe_result(data, "orders"))
+            can_deliver = bool(deliver is not None and result["cards"])
+            if not history.finish(user_id, search_id, result, delivery_possible=can_deliver):
+                raise MiniApiError(503, "not_saved", "Не удалось сохранить результат поиска.")
+        except asyncio.CancelledError:
+            history.fail(user_id, search_id, interrupted=True)
+            raise
+        except MiniApiError as err:
+            if err.status == 429:
+                history.reject(user_id, search_id)
+            else:
+                history.fail(user_id, search_id)
+            raise
+        except Exception:
+            history.fail(user_id, search_id)
+            raise
+        # The result is durable before any private message is attempted.
+        if can_deliver and history.claim_delivery(user_id, search_id):
+            sent = False
+            try:
+                await asyncio.wait_for(deliver(user_id, result), timeout=45)
+                sent = True
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # The chat may be unavailable or Telegram may have accepted
+                # only part of the batch. Never repeat an uncertain send.
+                pass
+            finally:
+                history.delivery_finished(user_id, search_id, sent=sent)
+        return history.get(user_id, search_id)
+
+    def observe(task):
+        jobs.discard(task)
+        if not task.cancelled():
+            task.exception()
+
     async def leads(request):
         try:
-            if request.query_string or request.content_type != "application/json":
-                raise MiniApiError(400, "invalid_body", "Отправь JSON в теле запроса.")
-            try:
-                payload = await request.json()
-            except (ValueError, TypeError, UnicodeError, RecursionError):
-                raise MiniApiError(400, "invalid_body", "Неверный формат запроса.") from None
-            if not isinstance(payload, dict):
-                raise MiniApiError(400, "invalid_body", "Неверный формат запроса.")
-            try:
-                user_id = telegram_user_id(payload.get("init_data"), token)
-            except ValueError:
-                raise MiniApiError(401, "invalid_auth", "Перезапусти Mini App из Telegram, чтобы продолжить.") from None
-            if user_id not in allowlist:
-                raise MiniApiError(403, "forbidden", "Доступ к NOVA не разрешён.")
+            user_id, payload = await read_authenticated(request)
             kind, params = _body(payload)
-            # Auth data is never forwarded to the search worker/model/provider.
-            result = await search(user_id, kind, params)
-            return json_reply(_safe_result(result, kind, params.get("source", "")))
-        except web.HTTPRequestEntityTooLarge:
-            return json_reply({"error": "Запрос слишком длинный.", "code": "too_large"}, status=413)
-        except MiniApiError as err:
-            return json_reply({"error": err.public_message, "code": err.code}, status=err.status)
-        except Exception:
-            # Never include upstream errors, token, initData or user fields.
-            return json_reply({"error": "Поиск временно недоступен. Попробуй позже.", "code": "unavailable"}, status=503)
+            if kind != "orders" or history is None:
+                # Directory records, including local OSM snapshot listings,
+                # are never retained in the history or mirrored into chat.
+                result = await search(user_id, kind, params)
+                return json_reply(dict(_safe_result(result, kind, params.get("source", "")),
+                                       history_saved=False, delivery_state="unavailable"))
+            search_id = job_id(payload.get("request_id"))
+            state, row = history.reserve(user_id, search_id, request_digest(params))
+            if state == "mismatch":
+                raise MiniApiError(409, "request_conflict", "Этот идентификатор относится к другому поиску.")
+            if state == "limit":
+                raise MiniApiError(429, "history_limit", "Достигнут лимит истории за 30 дней.")
+            if state == "duplicate":
+                return row_reply(row)
+            if len(jobs) >= 4:
+                history.reject(user_id, search_id)
+                raise MiniApiError(429, "busy", "Сейчас выполняются другие поиски.")
+            task = asyncio.create_task(run_saved_search(user_id, search_id, params))
+            jobs.add(task)
+            task.add_done_callback(observe)
+            # If the webview closes or disconnects, the tracked job continues.
+            # A slow response becomes 202; the client can restore from history.
+            try:
+                return row_reply(await asyncio.wait_for(asyncio.shield(task), timeout=85))
+            except asyncio.TimeoutError:
+                return row_reply(history.get(user_id, search_id))
+        except (web.HTTPRequestEntityTooLarge, MiniApiError) as err:
+            return reply_error(err)
+        except Exception as err:
+            return reply_error(err)
+
+    async def list_history(request):
+        try:
+            user_id, _ = await read_authenticated(request)
+            if history is None:
+                raise MiniApiError(503, "history_unavailable", "История пока недоступна.")
+            return json_reply({"history": history.list(user_id),
+                               "note": "Сохранены последние 10 поисков заказов за 30 дней. "
+                                       "Статус на момент поиска; проверь актуальность заявки. "
+                                       "Справочные карточки организаций не сохраняются."})
+        except (web.HTTPRequestEntityTooLarge, MiniApiError) as err:
+            return reply_error(err)
+        except Exception as err:
+            return reply_error(err)
+
+    async def stop_jobs(_app):
+        if jobs:
+            _, pending = await asyncio.wait(tuple(jobs), timeout=5)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     async def health(_request):
         return json_reply({"status": "ok"})
 
     app.router.add_post("/api/leads", leads)
     app.router.add_options("/api/leads", options)
+    app.router.add_post("/api/leads/history", list_history)
+    app.router.add_options("/api/leads/history", options)
+    app.on_cleanup.append(stop_jobs)
     app.router.add_get("/healthz", health)
     _mount_public_miniapp(app)
     return app

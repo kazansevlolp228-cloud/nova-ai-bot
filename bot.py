@@ -31,13 +31,14 @@ from core.agent import NovaAgent
 from core.web_builder.delivery import build_attachment, site_request
 from core.model_usage import get_usage_summary, reset_usage_owner, set_usage_owner
 from core.model_config import MODEL_IS_LOCAL, MODEL_NAME, SEND_PERSONAL_CONTEXT_TO_MODEL
-from memory.database import clear_user_memory, contains_sensitive_secret
+from memory.database import clear_user_memory, contains_sensitive_secret, DATA_DIR
 from tools.computer_control import action_from_text, execute_approved_action
 from tools.workspace_files import create_workspace_text_file, find_project_files, parse_note_request
 from tools.order_finder import parse_order_request, run_order_search_cards, _link as verified_order_url
 from tools.lead_cards import order_card_text, business_card_text, copy_text_from_draft
 from tools.business_sources import find_business_candidates
 from core.mini_api import MiniApiError, create_mini_api
+from core.lead_history import LeadHistory
 from tools.maps_search import find_map_cards, parse_map_search_request
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -293,6 +294,8 @@ async def mini_app_search(user_id, kind, params):
         raise MiniApiError(400, "invalid_kind", "Выбери официальный режим поиска.")
     task = _reserve_search(user_id, worker, args, kwargs)
     try:
+        if kind == "orders":
+            return await asyncio.shield(task)
         return await asyncio.wait_for(asyncio.shield(task), timeout=ORDER_SEARCH_WAIT_SECONDS)
     except asyncio.TimeoutError:
         raise MiniApiError(503, "timeout", "Поиск не успел завершиться. Попробуй позже.") from None
@@ -330,6 +333,38 @@ async def send_order_cards(message, result):
             await answer_long_text(message, draft, disable_link_preview=True)
     note = str(result.get("note") or "Перед откликом проверь исходную заявку. Никому не писал.")
     await answer_long_text(message, note, reply_markup=main_menu(), disable_link_preview=True)
+
+
+async def deliver_mini_orders(user_id, result):
+    """One private-chat delivery attempt; no recipient supplied by the client."""
+    if not is_allowed(user_id):
+        raise RuntimeError("Private delivery not allowed")
+    private = await bot.get_chat(user_id)
+    if private.id != user_id or private.type != "private":
+        raise RuntimeError("Private delivery not available")
+    cards = result.get("cards", [])[:10]
+    # One message per card, with its draft together, reducing notification
+    # volume. A partial failure is recorded and never re-sent automatically.
+    for index, card in enumerate(cards, 1):
+        if card.get("status") != "open" or not verified_order_url(card.get("url")):
+            continue
+        text = f"🔎 NOVA · результаты поиска из Mini App\n\n{order_card_text(card, index, len(cards))}"
+        draft = str(card.get("draft") or "").strip()
+        if draft:
+            text += "\n\n" + draft
+        if index == len(cards):
+            text += "\n\nСохранено в истории NOVA. Отклики заказчикам не отправлялись."
+        rows = [[InlineKeyboardButton(text="Открыть заявку", url=verified_order_url(card["url"]))]]
+        copy = copy_text_from_draft(draft)
+        if copy and 1 <= len(copy.encode("utf-16-le")) // 2 <= 256:
+            rows.append([InlineKeyboardButton(text="Скопировать отклик", copy_text=CopyTextButton(text=copy))])
+        # Every public field has bounded length, but protect Telegram's own
+        # message size too. The full result remains available in history.
+        if len(text) > 3900:
+            text = text[:3800] + "\n\nПолный результат в Mini App."
+        await bot.send_message(chat_id=user_id, text=text,
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                               disable_web_page_preview=True)
 
 
 async def offer_order_search(message, raw_request, user_id):
@@ -1241,7 +1276,9 @@ async def main():
             if not 1 <= port <= 65535 or not MINI_APP_URL:
                 raise RuntimeError("Неверная конфигурация NOVA_MINI_API_PORT / NOVA_MINI_APP_URL.")
             runner = web.AppRunner(
-                create_mini_api(TOKEN, ALLOWED_USER_IDS, MINI_APP_URL, mini_app_search),
+                create_mini_api(TOKEN, ALLOWED_USER_IDS, MINI_APP_URL, mini_app_search,
+                                history=LeadHistory(DATA_DIR / "nova_lead_history.db"),
+                                deliver=deliver_mini_orders),
                 access_log=None,
             )
             await runner.setup()

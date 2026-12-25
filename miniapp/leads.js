@@ -5,6 +5,7 @@
   const tg=window.Telegram?.WebApp, status=$("lead-status"), results=$("lead-results"), search=$("lead-search"), count=$("lead-count"), source=$("lead-source");
   const manual=$("lead-manual-draft"), pasted=$("lead-pasted-request");
   let active=null, seq=0, cooldown=0;
+  let historyBusy=false, historyTimer=null, openSavedId="", historyPollUntil=0;
   const mode=()=>form.querySelector('input[name="lead-kind"]:checked')?.value||"business";
   const clean=(v,n=1000)=>typeof v==="string"?v.trim().slice(0,n):"";
   function elem(tag,cls,value) {const e=document.createElement(tag);if(cls)e.className=cls;if(value)e.textContent=value;return e;}
@@ -42,16 +43,26 @@
     button.textContent=ok?"Скопировано":"Выдели и скопируй текст вручную";
     if(ok)setTimeout(()=>{button.textContent="Скопировать отклик";},2000);
   }
-  function draftBox(text,label="Черновик отклика"){
+  function draftBox(text,label="Черновик отклика",manualSave=false){
     const area=elem("div","lead-draft");area.append(elem("b","lead-index",label),elem("p","",text));
-    const b=elem("button","lead-action","Скопировать отклик");b.type="button";b.onclick=()=>copyDraft(text,b);area.append(b);return area;
+    const b=elem("button","lead-action","Скопировать отклик");b.type="button";b.onclick=()=>copyDraft(text,b);area.append(b);
+    if(manualSave){
+      const save=elem("button","lead-manual-link","Скачать черновик .txt");save.type="button";save.onclick=()=>{
+        // Explicit local download, not persistent localStorage and not sent to NOVA.
+        try { const url=URL.createObjectURL(new Blob([text+"\n"],{type:"text/plain;charset=utf-8"}));
+          const a=elem("a","","");a.href=url;a.download="nova-draft.txt";a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
+          save.textContent="Если браузер поддерживает загрузку, файл появится в загрузках";
+        } catch { save.textContent="Не удалось скачать. Скопируй черновик вручную."; }
+      };area.append(save);
+    }
+    return area;
   }
   function fact(parent,label,value){
     const text=clean(value,800);if(!text)return;
     const row=elem("div","lead-fact");row.append(elem("b","",label),elem("p","",text));parent.append(row);
   }
-  function renderOrder(c,i,total){
-    const a=elem("article","lead-card");a.append(elem("p","lead-index",`ЗАКАЗ ${i} / ${total}`),elem("h2","",clean(c.title,180)),elem("span","lead-chip","Приём откликов подтверждён источником"));
+  function renderOrder(c,i,total,archived=false){
+    const a=elem("article","lead-card");a.append(elem("p","lead-index",`ЗАКАЗ ${i} / ${total}`),elem("h2","",clean(c.title,180)),elem("span","lead-chip",archived?"Приём откликов подтверждён на момент поиска":"Приём откликов подтверждён источником"));
     a.append(elem("p","",[clean(c.published_at,60),clean(c.source,80)].filter(Boolean).join(" · ")));
     [["Срок приёма откликов",c.deadline],["Что указано в заявке",c.evidence||c.excerpt],["Задача",c.problem],["Предложение",c.solution],["Потенциальная польза",c.value],["Бюджет",c.budget||"Не указан"],["Условия участия",c.eligibility]].forEach(([k,v])=>fact(a,k,v));
     if(clean(c.draft))a.append(draftBox(clean(c.draft),clean(c.draft_label,120)||"Черновик отклика"));
@@ -77,10 +88,10 @@
     }
     return a;
   }
-  function render(data,kind){
+  function render(data,kind,archived=false){
     results.replaceChildren();state(clean(data.summary,1200)||"Поиск завершён.");
     if(Array.isArray(data.warnings))for(const w of data.warnings.slice(0,5)){const t=clean(w,350);if(t&&!status.textContent.includes(t))results.append(elem("p","lead-meta",t));}
-    if(kind==="orders"){const cards=data.cards.slice(0,10).filter(c=>safeLink(c?.url,"orders")&&c.status==="open"&&clean(c.title,150));cards.forEach((c,i)=>results.append(renderOrder(c,i+1,cards.length)));if(!cards.length)results.append(elem("p","lead-meta","Нет карточек с подтверждённым приёмом откликов."));}
+    if(kind==="orders"){const cards=data.cards.slice(0,10).filter(c=>safeLink(c?.url,"orders")&&c.status==="open"&&clean(c.title,150));cards.forEach((c,i)=>results.append(renderOrder(c,i+1,cards.length,archived)));if(!cards.length)results.append(elem("p","lead-meta","Нет карточек с подтверждённым приёмом откликов."));}
     if(kind==="business"){const cards=data.cards.slice(0,5).filter(c=>safeLink(c?.url,"manual")&&clean(c.name||c.title,150));cards.forEach((c,i)=>results.append(renderBusiness(c,i+1,cards.length)));
       if(Array.isArray(data.manual_links))for(const item of data.manual_links.slice(0,8)){const a=link(item?.url,clean(item?.label,80)||"Открыть источник ↗");if(a)results.append(a);}
     }
@@ -99,6 +110,80 @@
     if(u.origin!==PINNED_NOVA_API_ORIGIN&&!loopback)return "";
     if(u.pathname!=="/api/leads"||u.username||u.password||u.search||u.hash)return "";
     if(u.protocol!=="https:"&&!loopback)return "";return u.href;}catch{return "";}}
+  function deliveryText(value){
+    return {sent:"Отправлено в личный чат с NOVA.",failed:"В личный чат отправить не удалось.",pending:"Отправка в личный чат ещё не подтверждена.",unavailable:"Отправка в чат недоступна."}[value]||"Статус отправки не подтверждён.";
+  }
+  function delivery(data,kind){
+    const box=$("lead-delivery");if(!box)return;
+    if(kind!=="orders"){box.hidden=false;box.textContent="Карточки организаций не сохраняются в истории и не отправляются в чат. Ручной черновик можно скопировать или скачать." ;return;}
+    box.hidden=false;
+    const saved=data.history_saved===true?"Сохранено в истории NOVA.":data.history_saved===false?"Сохранение в истории не подтверждено.":"Статус сохранения не подтверждён.";
+    box.textContent=saved+"\n"+deliveryText(data.delivery_state);
+  }
+  function clearDelivery(){const box=$("lead-delivery");if(box){box.hidden=true;box.textContent="";}}
+  function historyEndpoint(){
+    const base=endpoint();if(!base)return "";
+    try{return new URL("/api/leads/history",base).href;}catch{return "";}
+  }
+  function showHistory(data){
+    const list=$("lead-history-list"),hint=$("lead-history-status");if(!list||!hint)return;
+    list.replaceChildren();let running=false;
+    const history=Array.isArray(data.history)?data.history.slice(0,20):[];
+    hint.textContent=history.length?(clean(data.note,350)||"Недавние результаты, доступные в твоём аккаунте."):"История заказов пока пуста.";
+    for(const entry of history){
+      if(!entry||typeof entry.search_id!=="string"||!["running","done","failed","interrupted"].includes(entry.status))continue;
+      if(entry.status==="running"||entry.delivery_state==="pending")running=true;
+      const title=clean(entry.result?.summary,150)||"Поиск публичных заказов";
+      const item=elem("article","lead-history-item");
+      const date=clean(entry.created_at,50),when=Date.parse(date);
+      const dateLabel=Number.isFinite(when)?new Date(when).toLocaleString("ru-RU"):"";
+      const label={running:"Выполняется",done:"Сохранено",failed:"Не завершён",interrupted:"Прерван"}[entry.status];
+      item.append(elem("b","",title),elem("small","",[dateLabel,label,deliveryText(entry.delivery_state)].filter(Boolean).join(" · ")));
+      if(entry.status==="done"&&entry.result&&Array.isArray(entry.result.cards)){
+        const button=elem("button","","Открыть сохранённые результаты →");button.type="button";
+        button.onclick=()=>{
+          active?.abort();seq++;active=null;search.disabled=false;
+          const radio=form.querySelector('input[name="lead-kind"][value="orders"]');if(radio)radio.checked=true;
+          updateForm();openSavedId=entry.search_id;
+          render(entry.result,"orders",true);delivery({history_saved:true,delivery_state:entry.delivery_state},"orders");
+          results.scrollIntoView?.({behavior:"smooth",block:"start"});
+        };item.append(button);
+      }
+      list.append(item);
+      if(openSavedId===entry.search_id&&entry.status==="done"&&entry.result)delivery({history_saved:true,delivery_state:entry.delivery_state},"orders");
+    }
+    return running;
+  }
+  function scheduleHistoryPoll(){
+    if(historyTimer!==null)clearTimeout(historyTimer);
+    historyTimer=null;
+    if(Date.now()<historyPollUntil)historyTimer=setTimeout(()=>{historyTimer=null;refreshHistory();},3000);
+  }
+  async function refreshHistory(){
+    const hint=$("lead-history-status");if(!hint||historyBusy)return;
+    const init=typeof tg?.initData==="string"?tg.initData:"",url=historyEndpoint();
+    if(!init){hint.textContent="Войди через кнопку поиска NOVA в Telegram, чтобы восстановить историю.";return;}
+    if(!url){hint.textContent="Сервер истории пока не настроен.";return;}
+    historyBusy=true;const c=new AbortController(),timer=setTimeout(()=>c.abort(),15000);
+    try{
+      const response=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({init_data:init}),credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"no-referrer",signal:c.signal});
+      if(!response.ok){hint.textContent=response.status===401?"Открой Mini App заново из Telegram.":response.status===403?"История недоступна для этого аккаунта.":"Не удалось обновить историю. Попробуй позже.";return;}
+      const data=await response.json();if(!data||!Array.isArray(data.history))throw new Error("invalid history");
+      const running=showHistory(data);
+      if(running&&!historyPollUntil)historyPollUntil=Date.now()+120000;
+      if(!running&&!active)historyPollUntil=0;
+      // A completed result is reopened only on explicit click, never re-run.
+      if(running||active) scheduleHistoryPoll();
+    }catch{hint.textContent="Не удалось загрузить историю. Проверь подключение и нажми «Обновить».";}
+    finally{historyBusy=false;clearTimeout(timer);}
+  }
+  function noteSearchStarted(){
+    historyPollUntil=Date.now()+120000;scheduleHistoryPoll();
+  }
+  $("lead-history-refresh")?.addEventListener("click",()=>{historyPollUntil=0;refreshHistory();});
+  document.querySelectorAll('[data-screen-link="leads"]').forEach(el=>el.addEventListener("click",()=>{historyPollUntil=0;refreshHistory();}));
+  document.addEventListener?.("visibilitychange",()=>{if(document.visibilityState==="visible"&&$("screen-leads")?.classList.contains("active"))refreshHistory();});
+
   function updateForm(){
     const b=mode()==="business";$("lead-order-fields").hidden=b;$("lead-business-fields").hidden=!b;$("lead-query").required=!b;$("lead-niche").required=b;$("lead-city").required=b;
     for(const option of count.options){option.disabled=b&&Number(option.value)>5;option.hidden=option.disabled;}if(b&&Number(count.value)>5)count.value="5";
@@ -107,27 +192,34 @@
     if(companyManual){companyManual.hidden=!b;if(!b){$("lead-company-name").value="";$("lead-company-category").value="";$("lead-company-draft").replaceChildren();$("lead-company-status").textContent="";}}
     manual.hidden=!(b&&source.value==="yandex_services");if(manual.hidden){pasted.value="";$("lead-pasted-draft").replaceChildren();$("lead-draft-status").textContent="";}
   }
-  form.querySelectorAll('input[name="lead-kind"]').forEach(el=>el.addEventListener("change",()=>{active?.abort();seq++;active=null;search.disabled=false;state("");results.replaceChildren();updateForm();}));
-  source.addEventListener("change",()=>{active?.abort();seq++;active=null;search.disabled=false;state("");results.replaceChildren();updateForm();});
-  function invalidateResults(){active?.abort();seq++;active=null;search.disabled=false;state("");results.replaceChildren();}
+  form.querySelectorAll('input[name="lead-kind"]').forEach(el=>el.addEventListener("change",()=>{active?.abort();seq++;active=null;search.disabled=false;state("");results.replaceChildren();clearDelivery();openSavedId="";updateForm();}));
+  source.addEventListener("change",()=>{active?.abort();seq++;active=null;search.disabled=false;state("");results.replaceChildren();clearDelivery();openSavedId="";updateForm();});
+  function invalidateResults(){active?.abort();seq++;active=null;search.disabled=false;state("");results.replaceChildren();clearDelivery();openSavedId="";}
   $("lead-website").addEventListener("change",invalidateResults);
   count.addEventListener("change",invalidateResults);
   for(const field of [$("lead-query"),$("lead-niche"),$("lead-city")])field.addEventListener("input",invalidateResults);
   form.onsubmit=async event=>{
-    event.preventDefault();if(active)return;if(Date.now()<cooldown){state("Подожди несколько секунд перед новым поиском.","error");return;}results.replaceChildren();state("");
+    event.preventDefault();if(active)return;if(Date.now()<cooldown){state("Подожди несколько секунд перед новым поиском.","error");return;}results.replaceChildren();state("");clearDelivery();openSavedId="";
     const kind=mode(), n=Number(count.value), query=$("lead-query").value.trim(), niche=$("lead-niche").value.trim(),city=$("lead-city").value.trim();
     if(!Number.isInteger(n)||n<1||n>(kind==="orders"?10:5)||(kind==="orders"?(!query||query.length>150||privateText(query)):(!niche||!city||niche.length>80||city.length>80||privateText(niche+" "+city)))){state("Проверь поля: нужна тема или ниша и город без личных контактов и ключей.","error");return;}
     const init=typeof tg?.initData==="string"?tg.initData:"";if(!init){launchHelp();return;}
     const url=endpoint();if(!url){state("Адрес сервера поиска не настроен.","error");return;}
     const filter=$("lead-website").value;
-    const body=kind==="orders"?{init_data:init,kind,query,count:n}:{init_data:init,kind,niche,city,count:n,source:source.value,missing_site:filter==="missing",website_filter:filter};
+    const request_id=typeof globalThis.crypto?.randomUUID==="function"?globalThis.crypto.randomUUID():undefined;
+    const body=kind==="orders"?{init_data:init,kind,query,count:n,...(request_id?{request_id}:{})}:{init_data:init,kind,niche,city,count:n,source:source.value,missing_site:filter==="missing",website_filter:filter};
     const c=new AbortController();active=c;const id=++seq,timer=setTimeout(()=>c.abort(),110000);search.disabled=true;
     state(kind==="orders"?"Ищу открытые заявки. Это может занять до двух минут…":"Ищу компании по выбранным параметрам…","loading");
+    if(kind==="orders")noteSearchStarted();
     try{const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body),credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"no-referrer",signal:c.signal});if(id!==seq)return;
       if(r.status===401){launchHelp();return;}if(r.status===403){state("Доступ к поиску не разрешён для аккаунта Telegram.","error");return;}if(r.status===429){cooldown=Date.now()+3000;let detail;try{detail=await r.json();}catch{}if(id!==seq)return;state(clean(detail?.error,200)||"Поиск уже выполняется или достигнут лимит. Попробуй позже.","error");return;}if(r.status===400){state("Сервер отклонил параметры. Проверь тему, город и количество.","error");return;}if(!r.ok){state("Сервер поиска пока недоступен. Результаты не подтверждены.","error");return;}
-      const data=await r.json();if(id!==seq)return;if(!data||typeof data!=="object"||!Array.isArray(data.cards))throw Error("invalid response");render(data,kind);cooldown=0;
-    }catch(e){if(id===seq)state(e.name==="AbortError"?"Не успел получить результат. Попробуй позже.":"Не удалось получить данные с сервера. Результаты не подтверждены.","error");}
-    finally{clearTimeout(timer);if(id===seq){active=null;search.disabled=false;}}
+      const data=await r.json();if(id!==seq)return;
+      if(r.status===202&&data?.status==="running"){state("Поиск уже выполняется. Следи за статусом в истории заказов.","loading");noteSearchStarted();refreshHistory();return;}
+      if(!data||typeof data!=="object"||!Array.isArray(data.cards))throw Error("invalid response");
+      render(data,kind);delivery(data,kind);
+      if(kind==="orders"){openSavedId=typeof data.search_id==="string"?data.search_id:"";refreshHistory();}
+      cooldown=0;
+    }catch(e){if(id===seq)state(e.name==="AbortError"?"Не успел получить ответ. Проверь историю: заказ мог сохраниться на сервере.":"Не удалось получить данные с сервера. Результаты не подтверждены.","error");}
+    finally{clearTimeout(timer);if(id===seq){active=null;search.disabled=false;}if(kind==="orders")refreshHistory();}
   };
   const manualCompanyButton=$("lead-company-make-draft");
   if(manualCompanyButton)manualCompanyButton.onclick=()=>{
@@ -138,11 +230,11 @@
     }
     const draft=`Здравствуйте! Подскажите, актуально ли для компании «${name}» (${category}) обновление сайта или онлайн-записи? Если вам это интересно, могу обсудить задачу и предложить варианты.`;
     output.textContent="Локальный непроверенный черновик по указанным тобой данным. Интерес компании и согласие на обращение не подтверждены.";
-    box.append(draftBox(draft,"Черновик для ручной проверки"));
+    box.append(draftBox(draft,"Черновик для ручной проверки",true));
   };
   $("lead-make-draft").onclick=()=>{const output=$("lead-draft-status"),box=$("lead-pasted-draft");box.replaceChildren();const text=pasted.value.trim();if(manual.hidden||text.length<12||text.length>700||privateText(text)){output.textContent="Вставь описание публичной задачи от 12 до 700 символов без личных данных, ссылок и ключей.";return;}
     const normalized=text.replace(/\s+/g," "),raw=normalized.slice(0,115),excerpt=normalized.length>115?(raw.lastIndexOf(" ")>55?raw.slice(0,raw.lastIndexOf(" "))+"…":raw+"…"):raw;
     output.textContent="Локальный черновик по твоему тексту (без ИИ). Проверь и откликнись вручную.";
-    box.append(draftBox("Здравствуйте! Вижу вашу задачу: «"+excerpt+"». Подскажите, какой результат важно получить в первой версии и какие материалы уже есть?"));};
+    box.append(draftBox("Здравствуйте! Вижу вашу задачу: «"+excerpt+"». Подскажите, какой результат важно получить в первой версии и какие материалы уже есть?","Локальный черновик",true));};
   updateForm();
 })();

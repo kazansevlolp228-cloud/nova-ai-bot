@@ -55,3 +55,14 @@
 
 #lead-manual-company h2{margin:0;font-size:17px}
 #lead-company-draft p{font-size:13px;overflow-wrap:anywhere;white-space:pre-wrap}
+.lead-delivery{margin:12px 0;padding:13px;border-radius:14px;background:#efe9fb;color:#514765;font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.lead-delivery[hidden]{display:none}
+.lead-history {margin:20px 0 16px;padding:15px;border:1px solid #e9e1d8;border-radius:18px;background:#fff;display:grid;gap:10px}
+.lead-history-head{display:flex;align-items:center;justify-content:space-between;gap:9px}
+.lead-history-head h2{margin:0;font-size:17px}
+.lead-history-list{display:grid;gap:7px}
+.lead-history-item{display:grid;gap:7px;padding:11px 10px;background:#f7f3ff;border-radius:12px;min-width:0;overflow-wrap:anywhere}
+.lead-history-item b{font-size:13px;color:#292536;line-height:1.35}
+.lead-history-item small{font-size:11px;color:#71647d;line-height:1.5}
+.lead-history-item button{border:0;border-radius:9px;background:#fff;color:#5140ae;font:inherit;font-weight:750;font-size:12px;padding:10px;text-align:left;cursor:pointer}
+.lead-history-item button:focus-visible,#lead-history-refresh:focus-visible{outline:2px solid #6748d5;outline-offset:3px}
