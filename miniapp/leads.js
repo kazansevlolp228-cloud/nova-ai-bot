@@ -114,7 +114,7 @@
   count.addEventListener("change",invalidateResults);
   for(const field of [$("lead-query"),$("lead-niche"),$("lead-city")])field.addEventListener("input",invalidateResults);
   form.onsubmit=async event=>{
-    event.preventDefault();if(active)return;if(Date.now()<cooldown){state("Подожди минуту перед новым поиском.","error");return;}results.replaceChildren();state("");
+    event.preventDefault();if(active)return;if(Date.now()<cooldown){state("Подожди несколько секунд перед новым поиском.","error");return;}results.replaceChildren();state("");
     const kind=mode(), n=Number(count.value), query=$("lead-query").value.trim(), niche=$("lead-niche").value.trim(),city=$("lead-city").value.trim();
     if(!Number.isInteger(n)||n<1||n>(kind==="orders"?10:5)||(kind==="orders"?(!query||query.length>150||privateText(query)):(!niche||!city||niche.length>80||city.length>80||privateText(niche+" "+city)))){state("Проверь поля: нужна тема или ниша и город без личных контактов и ключей.","error");return;}
     const init=typeof tg?.initData==="string"?tg.initData:"";if(!init){launchHelp();return;}
@@ -124,8 +124,8 @@
     const c=new AbortController();active=c;const id=++seq,timer=setTimeout(()=>c.abort(),110000);search.disabled=true;
     state(kind==="orders"?"Ищу открытые заявки. Это может занять до двух минут…":"Ищу компании по выбранным параметрам…","loading");
     try{const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body),credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"no-referrer",signal:c.signal});if(id!==seq)return;
-      if(r.status===401){launchHelp();return;}if(r.status===403){state("Доступ к поиску не разрешён для аккаунта Telegram.","error");return;}if(r.status===429){cooldown=Date.now()+60000;state("Поиск уже выполняется или достигнут лимит. Попробуй через минуту.","error");return;}if(r.status===400){state("Сервер отклонил параметры. Проверь тему, город и количество.","error");return;}if(!r.ok){state("Сервер поиска пока недоступен. Результаты не подтверждены.","error");return;}
-      const data=await r.json();if(id!==seq)return;if(!data||typeof data!=="object"||!Array.isArray(data.cards))throw Error("invalid response");render(data,kind);cooldown=Date.now()+60000;
+      if(r.status===401){launchHelp();return;}if(r.status===403){state("Доступ к поиску не разрешён для аккаунта Telegram.","error");return;}if(r.status===429){cooldown=Date.now()+3000;let detail;try{detail=await r.json();}catch{}if(id!==seq)return;state(clean(detail?.error,200)||"Поиск уже выполняется или достигнут лимит. Попробуй позже.","error");return;}if(r.status===400){state("Сервер отклонил параметры. Проверь тему, город и количество.","error");return;}if(!r.ok){state("Сервер поиска пока недоступен. Результаты не подтверждены.","error");return;}
+      const data=await r.json();if(id!==seq)return;if(!data||typeof data!=="object"||!Array.isArray(data.cards))throw Error("invalid response");render(data,kind);cooldown=0;
     }catch(e){if(id===seq)state(e.name==="AbortError"?"Не успел получить результат. Попробуй позже.":"Не удалось получить данные с сервера. Результаты не подтверждены.","error");}
     finally{clearTimeout(timer);if(id===seq){active=null;search.disabled=false;}}
   };

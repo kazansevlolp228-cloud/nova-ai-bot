@@ -295,6 +295,13 @@ class TelegramRoutes(unittest.IsolatedAsyncioTestCase):
         await self.botmod.leads_command(m)
         self.assertEqual(self.lookup.call_count, 1)
 
+    async def test_new_search_after_short_cooldown(self):
+        m = incoming("/leads")
+        await self.botmod.leads_command(m)
+        self.botmod.ORDER_SEARCH_LAST[_FAKE_ID] -= 4
+        await self.botmod.leads_command(m)
+        self.assertEqual(self.lookup.call_count, 2)
+
 
 class DraftTests(unittest.TestCase):
     def setUp(self):

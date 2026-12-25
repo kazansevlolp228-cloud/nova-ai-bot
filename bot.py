@@ -66,7 +66,7 @@ PENDING_MAP_SEARCH = set()
 # No Telegram recipients, drafts, or order contents are persisted here.
 ORDER_SEARCH_TASKS = {}
 ORDER_SEARCH_LAST = {}
-ORDER_SEARCH_COOLDOWN = 60
+ORDER_SEARCH_COOLDOWN = 3
 ORDER_SEARCH_MAX_ACTIVE = 2
 ORDER_SEARCH_WAIT_SECONDS = 120
 SITE_REVISE_USERS = {}
@@ -232,7 +232,7 @@ def _reserve_search(user_id, worker, args, kwargs):
         raise MiniApiError(429, "busy", "Сейчас обрабатываю другие поиски. Попробуй через минуту.")
     now = time.monotonic()
     if now - ORDER_SEARCH_LAST.get(user_id, -float("inf")) < ORDER_SEARCH_COOLDOWN:
-        raise MiniApiError(429, "cooldown", "Новый поиск можно запустить раз в минуту.")
+        raise MiniApiError(429, "cooldown", "Подожди 3 секунды перед новым поиском.")
     if not consume_model_request(user_id):
         raise MiniApiError(429, "cooldown", "Слишком много запросов. Попробуй через минуту.")
     ORDER_SEARCH_LAST[user_id] = now
