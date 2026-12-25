@@ -207,7 +207,7 @@ def _cards(items, city, count, missing_site):
     return cards
 
 
-def find_business_candidates(niche, city, count=5, source='2gis', missing_site=True):
+def find_business_candidates(niche, city, count=5, source='2gis', missing_site=True, *, status_only=False, website_filter=None):
     """Read-only directory lookup; no persistence or automatic outreach.
 
     Modes (operator environment only): manual (default), test (technical
@@ -224,6 +224,14 @@ def find_business_candidates(niche, city, count=5, source='2gis', missing_site=T
         return _result('За один запрос можно открыть от 1 до 5 карточек.')
     if type(missing_site) is not bool:
         return _result('Нужно явно выбрать, проверять ли наличие сайта.')
+    if website_filter is None:
+        website_filter = 'missing' if missing_site else 'all'
+    if website_filter not in ('all', 'missing', 'listed'):
+        return _result('Выбери фильтр сайта.')
+    # This additional filter is used only for the authorized technical test;
+    # normal licensed displays retain their existing safe status labels.
+    if not status_only and website_filter == 'listed':
+        return _result('Этот фильтр доступен в режиме проверки интеграции.')
     provider = SOURCES.get(source.strip().casefold()) if isinstance(source, str) else None
     if provider is None:
         return _result('Выбери 2ГИС, Яндекс Карты или Яндекс Исполнители.')
@@ -245,11 +253,16 @@ def find_business_candidates(niche, city, count=5, source='2gis', missing_site=T
     if mode not in ('test', 'licensed'):
         return _result('2ГИС доступен вручную. API включается только в явно выбранном тестовом режиме '
                        'или при лицензии, разрешающей такой показ данных в NOVA.', links)
+    if status_only and mode == 'licensed':
+        # The Mini App is a new presentation surface. Restrict its use to an
+        # integration status and official links until separately authorized.
+        return _result('Ключ 2ГИС настроен. В Mini App доступен официальный поиск вручную; '
+                       'автоматическая выдача требует подходящей лицензии для этого приложения.', links)
     params = {'q': f'{niche} {city}', 'key': key, 'type': 'branch', 'page': 1,
               'page_size': count, 'fields': 'items.rubrics,items.adm_div',
               'locale': 'ru_RU', 'search_type': 'one_branch'}
-    if missing_site:
-        params['has_site'] = 'false'
+    if website_filter != 'all':
+        params['has_site'] = 'false' if website_filter == 'missing' else 'true'
     try:
         payload = _mapping(_request_places(params))
         code = _mapping(payload.get('meta')).get('code')

@@ -37,6 +37,7 @@ from tools.workspace_files import create_workspace_text_file, find_project_files
 from tools.order_finder import parse_order_request, run_order_search_cards, _link as verified_order_url
 from tools.lead_cards import order_card_text, business_card_text, copy_text_from_draft
 from tools.business_sources import find_business_candidates
+from core.mini_api import MiniApiError, create_mini_api
 from tools.maps_search import find_map_cards, parse_map_search_request
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -45,6 +46,7 @@ ALLOWED_USER_IDS = frozenset(
     for value in os.getenv("NOVA_ALLOWED_USER_IDS", "").split(",")
     if value.strip().isdigit()
 )
+MINI_API_PORT = os.getenv("NOVA_MINI_API_PORT", "").strip()
 MINI_APP_URL = os.getenv("NOVA_MINI_APP_URL", "").strip()
 parsed_mini_app_url = urlparse(MINI_APP_URL)
 if parsed_mini_app_url.scheme != "https" or not parsed_mini_app_url.netloc:
@@ -220,30 +222,35 @@ def _order_done(user_id, task):
         task.exception()  # Observe even if Telegram disconnected or wait timed out.
 
 
-async def _protected_search(message, user_id, worker, *args, progress, **kwargs):
+def _reserve_search(user_id, worker, args, kwargs):
+    """Chat and Mini App share a single rate/concurrency guard."""
     if not is_allowed(user_id):
-        await message.answer("Доступ к NOVA не разрешён.")
-        return None
-    if not is_private_chat(message):
-        await message.answer("Поиск доступен только в личном чате с NOVA.")
-        return None
+        raise MiniApiError(403, "forbidden", "Доступ к NOVA не разрешён.")
     if user_id in ORDER_SEARCH_TASKS:
-        await message.answer("Поиск уже идёт. Второй не запускаю.")
-        return None
+        raise MiniApiError(429, "busy", "Поиск уже идёт. Второй не запускаю.")
     if len(ORDER_SEARCH_TASKS) >= ORDER_SEARCH_MAX_ACTIVE:
-        await message.answer("Сейчас обрабатываю другие поиски. Попробуй через минуту.")
-        return None
+        raise MiniApiError(429, "busy", "Сейчас обрабатываю другие поиски. Попробуй через минуту.")
     now = time.monotonic()
     if now - ORDER_SEARCH_LAST.get(user_id, -float("inf")) < ORDER_SEARCH_COOLDOWN:
-        await message.answer("Новый поиск можно запустить раз в минуту.")
-        return None
+        raise MiniApiError(429, "cooldown", "Новый поиск можно запустить раз в минуту.")
     if not consume_model_request(user_id):
-        await message.answer("Слишком много запросов. Попробуй через минуту.")
-        return None
+        raise MiniApiError(429, "cooldown", "Слишком много запросов. Попробуй через минуту.")
     ORDER_SEARCH_LAST[user_id] = now
     task = asyncio.create_task(_order_worker(worker, args, kwargs, user_id))
     ORDER_SEARCH_TASKS[user_id] = task
     task.add_done_callback(lambda completed: _order_done(user_id, completed))
+    return task
+
+
+async def _protected_search(message, user_id, worker, *args, progress, **kwargs):
+    if not is_private_chat(message):
+        await message.answer("Поиск доступен только в личном чате с NOVA.")
+        return None
+    try:
+        task = _reserve_search(user_id, worker, args, kwargs)
+    except MiniApiError as err:
+        await message.answer(err.public_message)
+        return None
     await message.answer(progress)
     try:
         return await asyncio.wait_for(asyncio.shield(task), timeout=ORDER_SEARCH_WAIT_SECONDS)
@@ -253,6 +260,44 @@ async def _protected_search(message, user_id, worker, *args, progress, **kwargs)
         print(f"NOVA LEADS ERROR: {type(error).__name__}", flush=True)
         await message.answer("Не удалось закончить поиск. Попробуй позже. Сообщения заказчикам не отправлялись.")
     return None
+
+
+async def mini_app_search(user_id, kind, params):
+    """Run the same bounded order search as chat, returning cards to Mini App."""
+    if kind == "orders":
+        topic, count = params["query"], params["count"]
+        raw = f"/leads {count}" + (" " + topic if topic else "")
+        worker, args, kwargs = run_order_search_cards, (raw,), {}
+    elif kind == "business":
+        if params["source"] == "osm":
+            try:
+                from tools.osm_business_source import find_osm_business_candidates
+            except ImportError:
+                return {
+                    "summary": "Локальный справочник OpenStreetMap пока не подключён.",
+                    "cards": [], "warnings": [],
+                    "note": "Нужен разрешённый локальный снимок данных выбранного города. "
+                            "Результаты не выдумываю.",
+                    "manual_links": [{"label": "Открыть OpenStreetMap", "url": "https://www.openstreetmap.org/"}],
+                }
+            worker, args, kwargs = find_osm_business_candidates, (params["niche"], params["city"]), {
+                "count": params["count"], "website_filter": params["website_filter"],
+            }
+        else:
+            worker, args, kwargs = find_business_candidates, (params["niche"], params["city"]), {
+                "count": params["count"], "source": params["source"],
+                "missing_site": params["missing_site"], "status_only": True,
+                "website_filter": params["website_filter"],
+            }
+    else:
+        raise MiniApiError(400, "invalid_kind", "Выбери официальный режим поиска.")
+    task = _reserve_search(user_id, worker, args, kwargs)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=ORDER_SEARCH_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        raise MiniApiError(503, "timeout", "Поиск не успел завершиться. Попробуй позже.") from None
+    except Exception:
+        raise MiniApiError(503, "unavailable", "Не удалось закончить поиск. Попробуй позже.") from None
 
 
 async def send_order_cards(message, result):
@@ -782,6 +827,15 @@ async def start(message: Message):
     )
 
     if MINI_APP_URL:
+        if MINI_API_PORT:
+            # An inline button supplies signed Telegram initData. The legacy
+            # keyboard launch remains available for sendData-based chat actions.
+            await message.answer(
+                "Открой поиск внутри NOVA:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="🔎 Открыть поиск в NOVA", web_app=WebAppInfo(url=MINI_APP_URL))
+                ]]),
+            )
         await message.answer(
             "Открой Mini App кнопкой ниже. Отправленный запрос появится в этом чате.",
             reply_markup=mini_app_keyboard(),
@@ -1177,7 +1231,23 @@ async def main():
     print("================================")
 
     delay = 2
+    runner = None
     try:
+        if MINI_API_PORT:
+            from aiohttp import web
+            # Do not implicitly take the generic PORT or change an existing
+            # public route. The operator explicitly enables this port.
+            port = int(MINI_API_PORT)
+            if not 1 <= port <= 65535 or not MINI_APP_URL:
+                raise RuntimeError("Неверная конфигурация NOVA_MINI_API_PORT / NOVA_MINI_APP_URL.")
+            runner = web.AppRunner(
+                create_mini_api(TOKEN, ALLOWED_USER_IDS, MINI_APP_URL, mini_app_search),
+                access_log=None,
+            )
+            await runner.setup()
+            site = web.TCPSite(runner, host="0.0.0.0", port=port)
+            await site.start()
+            print("NOVA Mini App API запущен.", flush=True)
         while True:
             try:
                 await bot.me()
@@ -1189,6 +1259,8 @@ async def main():
         await ensure_search_command_in_menu()
         await dp.start_polling(bot, close_bot_session=False)
     finally:
+        if runner is not None:
+            await runner.cleanup()
         await bot.session.close()
 
 
