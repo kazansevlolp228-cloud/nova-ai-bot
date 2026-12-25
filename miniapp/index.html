@@ -125,7 +125,10 @@
           <div class="lead-history-head"><h2 id="lead-history-title">История заказов</h2><button id="lead-history-refresh" class="text-link" type="button">Обновить ↻</button></div>
           <p class="lead-note">Здесь сохраняются недавние поиски публичных заказов. Можно восстановить результаты после закрытия Mini App, не запуская поиск заново.</p>
           <p id="lead-history-status" class="lead-note" role="status" aria-live="polite"></p>
-          <button id="lead-history-export" class="lead-manual-link lead-history-export" type="button" disabled>Скачать сохранённые заказы .txt</button>
+          <div class="lead-history-export-actions">
+            <button id="lead-history-copy" class="lead-manual-link lead-history-export" type="button" disabled>Скопировать историю</button>
+            <button id="lead-history-export" class="lead-manual-link lead-history-export" type="button" disabled>Скачать .txt</button>
+          </div>
           <p id="lead-history-export-status" class="lead-note" role="status" aria-live="polite"></p>
           <div id="lead-history-export-fallback"></div>
           <div id="lead-history-list" class="lead-history-list"></div>

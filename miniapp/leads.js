@@ -175,7 +175,7 @@
   }
   function syncExport(entries){
     exportableHistory=entries.slice(0,20).filter(entry=>savedOrders(entry).length>0);
-    const button=$("lead-history-export");if(button)button.disabled=!exportableHistory.length;
+    for(const id of ["lead-history-export","lead-history-copy"]){const button=$(id);if(button)button.disabled=!exportableHistory.length;}
     // Keep an explicitly opened manual-copy fallback usable through background
     // history refreshes. Clear it if there is no authorized saved data.
     if(!exportableHistory.length){
@@ -183,6 +183,28 @@
       const status=$("lead-history-export-status");if(status)status.textContent="";
     }
   }
+  function showHistoryCopyFallback(text){
+    const fallback=$("lead-history-export-fallback");if(!fallback)return;
+    fallback.replaceChildren();const preview=elem("textarea", "", "");
+    preview.value=text;preview.readOnly=true;preview.setAttribute("aria-label","Текст экспорта истории");
+    fallback.append(preview);preview.focus();preview.select();
+  }
+  async function copySavedHistory(){
+    const text=makeHistoryText(exportableHistory),status=$("lead-history-export-status");
+    if(!text)return;
+    try{
+      if(!navigator.clipboard?.writeText)throw Error("clipboard unavailable");
+      await navigator.clipboard.writeText(text);
+      if(status)status.textContent="История скопирована.";
+      $("lead-history-export-fallback")?.replaceChildren();
+    }catch{
+      // Some Telegram webviews block Clipboard API or downloads. Keep a
+      // manual, selectable fallback available on this explicit user action.
+      showHistoryCopyFallback(text);
+      if(status)status.textContent="Выделен весь текст. Скопируй его вручную.";
+    }
+  }
+  $("lead-history-copy")?.addEventListener("click",copySavedHistory);
   function exportSavedHistory(entries){
     const status=$("lead-history-export-status"),fallback=$("lead-history-export-fallback");
     const text=makeHistoryText(entries);
