@@ -138,6 +138,26 @@ class NovaQualityEngine:
             warning=True
         )
 
+        # These are heuristics, not rendered accessibility or responsive tests.
+        controls = re.findall(r"<(?:button|input|select|textarea)\b[^>]*>", html, re.I)
+        check(
+            "Focus styles",
+            not controls or bool(re.search(r":focus(?:-visible|-within)?\b", css, re.I)),
+            "У форм/кнопок не найдено явно заданное состояние фокуса; нужно проверить клавиатуру.",
+            warning=True,
+        )
+        check(
+            "Fluid layout cues",
+            bool(re.search(r"(?:max-width\s*:|minmax\s*\(|clamp\s*\(|min\s*\(|width\s*:\s*[\d.]+%)", css, re.I)),
+            "Не найдены явные признаки гибкой ширины; нужна проверка мобильного экрана.",
+            warning=True,
+        )
+        check(
+            "No disabled zoom",
+            not re.search(r"user-scalable\s*=\s*(?:no|0)|maximum-scale\s*=", html, re.I),
+            "Запрещено масштабирование страницы.",
+        )
+
         total = len(report["checks"])
         passed = report["score"]
 

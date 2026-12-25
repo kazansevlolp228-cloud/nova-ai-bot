@@ -1,4 +1,5 @@
 import re
+import json
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -54,9 +55,19 @@ def build_attachment(prompt):
         with ZipFile(archive, "w", ZIP_DEFLATED) as package:
             for name in names:
                 package.write(result / name, name)
+        report_note = ""
+        report_path = result / "quality_report.json"
+        if report_path.is_file():
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                warnings = report.get("warnings", [])
+                if isinstance(warnings, list) and warnings:
+                    report_note = f" Статические замечания: {len(warnings)} (проверь адаптивность и доступность вручную)."
+            except (OSError, ValueError, TypeError, AttributeError):
+                report_note = " Подробности статической проверки недоступны."
         caption = (
             "Сайт сгенерирован по согласованному описанию. "
-            "Проведена статическая проверка файлов; внешний вид и функции в браузере не проверены. "
-            "Распакуй архив и открой index.html."
+            "Проведена статическая проверка файлов; внешний вид и функции в браузере не проверены."
+            + report_note + " Распакуй архив и открой index.html."
         )
     return archive.getvalue(), caption

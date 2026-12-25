@@ -14,7 +14,7 @@ from core.web_builder.design_intelligence import NovaDesignIntelligence
 
 COFFEE = "Мне нужен сайт кофейни. Белый фон #FAF7EE, бордовый текст #71343B. Только меню и адрес. Без карточек, отзывов и hero."
 PORTFOLIO = "Создай сайт портфолио. Чёрный #080808, оранжевый #FF6811. Два раздела: работы, контакты. Асимметрия. Без карточек."
-CSS = """body{margin:0;color:#333}
+CSS = """body{margin:0;color:#333; --coffee:#FAF7EE; --coffee-ink:#71343B; --portfolio:#080808; --portfolio-accent:#FF6811}
 @media (max-width:480px){body{padding:10px}}
 @media (prefers-reduced-motion:reduce){*{animation:none}}
 /* NOVA_END */"""

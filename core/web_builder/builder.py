@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 from bs4 import BeautifulSoup
-from core.web_builder.design_intelligence import NovaDesignIntelligence
+from core.web_builder.design_intelligence import NovaDesignIntelligence, extract_contract, normalize_hex
 from core.model_usage import record_model_usage
 from core.model_config import (
     MODEL_API_HEADERS, MODEL_API_URL, MODEL_IS_LOCAL, MODEL_NAME,
@@ -25,7 +25,7 @@ PROJECTS = ROOT / "projects"
 MAX_HTML = 14_000
 MAX_CSS = 24_000
 MAX_JS = 16_000
-PIPELINE_VERSION = "prompt-first-v1"
+PIPELINE_VERSION = "prompt-first-v2"
 BUILD_BUDGET_SECONDS = 240
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -112,7 +112,10 @@ class NovaWebBuilder:
 {brief}
 
 - Не навязывай стандартное число разделов, hero или CTA. Структура зависит от задачи.
-- Используй семантический HTML, meta viewport, title и осмысленные элементы управления.
+- Используй семантический HTML, html lang, title и один viewport width=device-width, initial-scale=1.
+- Не убирай масштабирование. Каждому полю и кнопке дай понятное доступное название.
+- Изображения только встроенные безопасные data:image или SVG; у img обязательно alt.
+- Анимация и навигация не должны мешать клавиатуре. Не добавляй скрытые поля, сбор паролей, файлов или оплату.
 - Подключи локальные style.css и script.js; без внешних ресурсов, скриптов, iframe, обработчиков onclick и отправки форм.
 - Для демонстрационных форм явно поясняй, что данные не отправляются.
 - Вёрстка компактная, до {MAX_HTML} символов, но целая.
@@ -131,9 +134,26 @@ class NovaWebBuilder:
             raise ValueError("Требуется один HTML-документ с head и body.")
         if not soup.head.title or not soup.body.get_text(strip=True):
             raise ValueError("В HTML отсутствует заголовок или содержание.")
+        contract = extract_contract(prompt)
+        lang = str(soup.html.get("lang", "")).strip()
+        if not re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*", lang):
+            raise ValueError("HTML не содержит корректного атрибута языка lang.")
+        if contract.lang and lang.split("-")[0].lower() != contract.lang:
+            raise ValueError("Модель не соблюла явно заданный язык сайта.")
+        viewports = soup.find_all("meta", attrs={"name": re.compile(r"^viewport$", re.I)})
+        if len(viewports) > 1:
+            raise ValueError("HTML содержит конфликтующие viewport.")
+        if not viewports:
+            soup.head.append(soup.new_tag("meta", attrs={"name": "viewport", "content": "width=device-width, initial-scale=1"}))
+        else:
+            viewport = str(viewports[0].get("content", ""))
+            if re.search(r"user-scalable\s*=\s*(?:no|0)\b", viewport, re.I) or re.search(r"maximum-scale\s*=", viewport, re.I):
+                raise ValueError("HTML ограничивает масштабирование на телефоне.")
+            if not re.search(r"width\s*=\s*device-width\b", viewport, re.I):
+                raise ValueError("Viewport не адаптирован к ширине телефона.")
         for tag in soup.find_all(True):
             name = tag.name.lower()
-            if name in {"iframe", "frame", "object", "embed", "base"}:
+            if name in {"iframe", "frame", "object", "embed", "base", "portal", "fencedframe"}:
                 raise ValueError("HTML содержит недопустимый внешний или активный элемент.")
             if name == "meta" and tag.get("http-equiv", "").lower() in {"refresh", "content-security-policy"}:
                 if tag.get("http-equiv", "").lower() == "refresh":
@@ -142,20 +162,35 @@ class NovaWebBuilder:
                 continue
             if name == "script" and (tag.get("src") != "script.js" or tag.get_text(strip=True)):
                 raise ValueError("Разрешён только локальный script.js.")
-            if name == "link" and tag.get("href") != "style.css":
+            if name == "link" and (tag.get("href") != "style.css" or tag.get("rel") != ["stylesheet"]):
                 raise ValueError("Разрешён только локальный style.css.")
+            if name == "script":
+                if tag.get("type", "").lower() not in {"", "text/javascript", "application/javascript"}:
+                    raise ValueError("Разрешён только классический локальный script.js.")
+                tag["defer"] = ""
+                tag.attrs.pop("async", None)
+            if name == "img" and not tag.has_attr("alt"):
+                raise ValueError("У изображения отсутствует alt.")
+            if name == "input" and tag.get("type", "").lower() in {"password", "file", "hidden"}:
+                raise ValueError("В демонстрации нельзя собирать пароли, файлы и скрытые данные.")
+            if name == "style" and re.search(r"@import\b|\burl\s*\(", tag.get_text(), re.I):
+                raise ValueError("Встроенные стили содержат подключение внешних ресурсов.")
             for attr, value in tag.attrs.items():
-                if attr.startswith("on") or attr in {"ping", "srcdoc", "srcset"}:
+                if attr.startswith("on") or attr in {"ping", "srcdoc", "srcset", "formtarget"}:
                     raise ValueError("Активные HTML-атрибуты или внешние ресурсы недопустимы.")
                 if isinstance(value, str) and value.strip().casefold().startswith(("javascript:", "vbscript:")):
                     raise ValueError("HTML содержит недопустимый активный адрес.")
-                if attr in {"src", "poster", "background"} and value != "script.js":
+                if attr == "style" and re.search(r"@import\b|\burl\s*\(", str(value), re.I):
+                    raise ValueError("Встроенные стили содержат подключение внешних ресурсов.")
+                if attr in {"src", "poster", "background"} and not (name == "script" and value == "script.js"):
                     if not (isinstance(value, str) and re.match(r"^data:image/(?:png|jpeg|gif|webp);base64,", value, re.I)):
                         raise ValueError("В ZIP нет файла для подключённого ресурса.")
                 if attr in {"action", "formaction"}:
                     raise ValueError("Статический сайт не может отправлять формы.")
                 if attr in {"href", "xlink:href"} and name not in {"a", "link"} and not str(value).startswith("#"):
                     raise ValueError("Внешние ресурсы и ссылки SVG недопустимы.")
+        if len(soup.find_all("script", src="script.js")) > 1 or len(soup.find_all("link", href="style.css")) > 1:
+            raise ValueError("HTML повторно подключает файлы сайта.")
         ids = [tag.get("id") for tag in soup.find_all(id=True)]
         if len(ids) != len(set(ids)) or any(not item for item in ids):
             raise ValueError("HTML содержит повторяющиеся или пустые идентификаторы.")
@@ -165,11 +200,24 @@ class NovaWebBuilder:
                 raise ValueError("HTML содержит ссылку на отсутствующий раздел.")
             if href and not href.startswith(("#", "https://", "http://", "mailto:", "tel:")):
                 raise ValueError("В ZIP нет файла для локальной ссылки.")
+            if anchor.get("target", "").lower() == "_blank":
+                rel = set(anchor.get("rel", []))
+                anchor["rel"] = sorted(rel | {"noopener", "noreferrer"})
             if href and not href.startswith("#") and href not in prompt:
                 raise ValueError("В HTML появилась внешняя ссылка, которой нет в запросе.")
-        for tag in soup.find_all(["input", "button"]):
+        for tag in soup.find_all(["input", "button", "select", "textarea"]):
             if tag.get("type", "").lower() == "submit" or (tag.name == "button" and tag.find_parent("form") and not tag.has_attr("type")):
                 raise ValueError("Для демоформ используй type=button без отправки данных.")
+            if tag.name == "button" and not (tag.get_text(strip=True) or tag.get("aria-label") or tag.get("aria-labelledby")):
+                raise ValueError("У кнопки нет доступного названия.")
+            if tag.name in {"input", "select", "textarea"} and tag.get("type", "").lower() not in {"button", "reset"}:
+                ident = tag.get("id")
+                label = soup.find("label", attrs={"for": ident}) if ident else None
+                if not (label or tag.find_parent("label") or tag.get("aria-label") or tag.get("aria-labelledby")):
+                    raise ValueError("У поля формы нет доступного названия.")
+            for ref in tag.get("aria-labelledby", "").split():
+                if ref not in ids:
+                    raise ValueError("Поле или кнопка ссылается на отсутствующую подпись.")
         if not soup.find("link", href="style.css"):
             soup.head.append(soup.new_tag("link", rel="stylesheet", href="style.css"))
         if not soup.find("script", src="script.js"):
@@ -196,6 +244,37 @@ class NovaWebBuilder:
         if re.search(r"@import\b|\burl\s*\(", css, re.I):
             raise ValueError("CSS содержит подключение внешних ресурсов.")
         return css
+
+    @staticmethod
+    def _palette_matches(html, css, prompt):
+        required = set(extract_contract(prompt).colors)
+        if not required:
+            return
+        soup = BeautifulSoup(html, "html.parser")
+        css_sources = [css]
+        for tag in soup.find_all("style"):
+            css_sources.append(tag.get_text())
+        values = []
+        for tag in soup.find_all(True):
+            if tag.has_attr("style"):
+                css_sources.append("{" + str(tag["style"]) + "}")
+            for attr in ("fill", "stroke", "stop-color"):
+                if tag.has_attr(attr):
+                    values.append(str(tag[attr]))
+        # Extract declaration values, not CSS ID selectors or body copy. Custom
+        # properties count as defined tokens; actual rendered use is unverified.
+        for source in css_sources:
+            source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+            values.extend(re.findall(r"(?:[;{]\s*)[-a-zA-Z0-9]+\s*:\s*([^{};]+)", source))
+        styles = "\n".join(values)
+        actual = {normalize_hex(m.group()) for m in re.finditer(r"(?<![\w#])#(?:[\da-f]{6}|[\da-f]{3})(?![\da-f])", styles, re.I)}
+        for match in re.finditer(r"\brgba?\(\s*(\d{1,3})[ ,]+(\d{1,3})[ ,]+(\d{1,3})(?:\s*[,/]\s*[\d.]+)?\s*\)", styles, re.I):
+            parts = [int(n) for n in match.groups()]
+            if max(parts) <= 255:
+                actual.add("#" + "".join(f"{n:02x}" for n in parts))
+        missing = sorted(required - actual)
+        if missing:
+            raise ValueError("Явно заданные HEX-цвета не найдены в стилях: " + ", ".join(missing))
 
     @staticmethod
     def _js_document(js):
@@ -251,6 +330,7 @@ prefers-reduced-motion. Не подключай внешние ресурсы. �
 CSS обязательно добавь комментарий /* NOVA_END */ после всех закрывающих скобок.
 Верни целый CSS.
 """, 3200))
+            self._palette_matches(html, css, prompt)
             (folder / "style.css").write_text(css, encoding="utf-8")
 
             js = self._js_document(self.ask_model(f"""
@@ -295,6 +375,8 @@ CSS обязательно добавь комментарий /* NOVA_END */ п
             return "Время ожидания ИИ истекло. Готовый сайт не создан."
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
+            if status == 402:
+                return "ИИ-провайдер требует оплату или доступ к квоте (HTTP 402); сайт не создан."
             if status == 429:
                 return "Лимит ИИ-провайдера исчерпан; готовый сайт не создан."
             return f"ИИ-провайдер отклонил запрос (HTTP {status}); готовый сайт не создан."

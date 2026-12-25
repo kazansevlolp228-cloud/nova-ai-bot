@@ -39,6 +39,7 @@ from tools.lead_cards import order_card_text, business_card_text, copy_text_from
 from tools.business_sources import find_business_candidates
 from core.mini_api import MiniApiError, create_mini_api
 from core.lead_history import LeadHistory
+from tools.pdf_extract import BoundedPdfBuffer, MAX_BYTES as PDF_MAX_BYTES, PdfInputError, extract_pdf_text
 from tools.maps_search import find_map_cards, parse_map_search_request
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -64,6 +65,9 @@ PENDING_MEMORY_CLEAR = {}
 PENDING_WORKSPACE_FILES = {}
 PENDING_SITE_GENERATIONS = {}
 PENDING_MAP_SEARCH = set()
+PDF_TASKS = {}
+PDF_LAST = {}
+PDF_MAX_ACTIVE = 2
 # No Telegram recipients, drafts, or order contents are persisted here.
 ORDER_SEARCH_TASKS = {}
 ORDER_SEARCH_LAST = {}
@@ -1080,6 +1084,7 @@ async def menu_handler(callback: CallbackQuery):
         response = (
             "ℹ️ Команды NOVA AI\n\n"
             "/start — главное меню\n"
+            "PDF до 5 МБ — отправь файлом в личный чат, извлеку доступный текст локально\n"
             "память — показать сохранённые факты\n"
             "запомни ... — сохранить личную заметку\n"
             "включи историю — сохранять последние сообщения для контекста\n"
@@ -1178,6 +1183,71 @@ async def handle_web_app_data(message: Message):
     await answer_with_nova(message, prompt.strip(), message.from_user.id, from_app=True)
 
 
+async def _pdf_job(message):
+    document = message.document
+    try:
+        with BoundedPdfBuffer() as buffer:
+            await asyncio.wait_for(message.bot.download(document.file_id, destination=buffer, timeout=15), timeout=20)
+            data = buffer.getvalue()
+        result = await asyncio.to_thread(extract_pdf_text, data)
+    except PdfInputError as error:
+        await message.answer(str(error))
+        return
+    except asyncio.TimeoutError:
+        await message.answer("Не успел загрузить файл. Попробуй ещё раз.")
+        return
+    except Exception:
+        await message.answer("Не удалось обработать PDF. Попробуй отправить корректный файл меньшего размера.")
+        return
+    summary = f"Извлекла текст локально из {result['processed_pages']} из {result['total_pages']} страниц."
+    if result["truncated"]:
+        summary += " Показан фрагмент: до 10 страниц и 12 000 символов."
+    if result["empty_pages"]:
+        summary += f" Страниц без извлекаемого текста: {result['empty_pages']} (OCR не подключён)."
+    await message.answer(summary + " Не передаю документ ИИ и не сохраняю его в памяти NOVA.")
+    await answer_long_text(message, result["text"], disable_link_preview=True, reply_markup=main_menu())
+
+
+def _pdf_done(user_id, task):
+    if PDF_TASKS.get(user_id) is task:
+        PDF_TASKS.pop(user_id, None)
+    if not task.cancelled():
+        task.exception()
+
+
+@dp.message(F.document)
+async def handle_pdf_document(message: Message):
+    user_id = message.from_user.id if message.from_user else None
+    if not is_allowed(user_id):
+        await message.answer("Доступ к NOVA не разрешён.")
+        return
+    if not is_private_chat(message):
+        await message.answer("Извлечение текста из PDF доступно только в личном чате с NOVA.")
+        return
+    document = message.document
+    filename = (document.file_name or "").casefold()
+    mime = (document.mime_type or "").casefold()
+    if not (filename.endswith(".pdf") or mime == "application/pdf"):
+        await message.answer("Пока доступно извлечение текста только из PDF. Фото, голосовые и другие документы ещё не подключены.")
+        return
+    if not isinstance(document.file_size, int) or not 1 <= document.file_size <= PDF_MAX_BYTES:
+        await message.answer("Пришли PDF размером до 5 МБ.")
+        return
+    if user_id in PDF_TASKS or len(PDF_TASKS) >= PDF_MAX_ACTIVE:
+        await message.answer("Обработка PDF уже выполняется. Дождись результата.")
+        return
+    now = time.monotonic()
+    if now - PDF_LAST.get(user_id, -float("inf")) < 3:
+        await message.answer("Подожди несколько секунд перед следующим PDF.")
+        return
+    PDF_LAST[user_id] = now
+    task = asyncio.create_task(_pdf_job(message))
+    PDF_TASKS[user_id] = task
+    task.add_done_callback(lambda completed: _pdf_done(user_id, completed))
+    await message.answer("Читаю PDF локально: до 10 страниц и 12 000 символов.")
+    await asyncio.shield(task)
+
+
 @dp.message()
 async def handle_message(message: Message):
     if not is_allowed(message.from_user.id if message.from_user else None):
@@ -1185,7 +1255,7 @@ async def handle_message(message: Message):
         return
 
     if not message.text:
-        await message.answer("Пока я принимаю только текст.")
+        await message.answer("Отправь текст или PDF до 5 МБ. Фото и голосовые пока не поддерживаются.")
         return
 
     text = message.text.strip().lower()
@@ -1227,6 +1297,7 @@ async def handle_message(message: Message):
         response = (
             "ℹ️ Команды NOVA AI\n\n"
             "/start — главное меню\n"
+            "PDF до 5 МБ — отправь файлом в личный чат, извлеку доступный текст локально\n"
             "память — показать сохранённые факты\n"
             "запомни ... — сохранить личную заметку\n"
             "включи историю / выключи историю — управление контекстом диалогов\n"
