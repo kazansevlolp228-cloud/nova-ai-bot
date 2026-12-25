@@ -27,13 +27,12 @@ load_dotenv()
 
 from core.agent import NovaAgent
 from core.web_builder.delivery import build_attachment, site_request
-from core.web_builder.builder import NovaWebBuilder
-from core.web_builder.preview import render_design_preview
 from core.model_usage import get_usage_summary, reset_usage_owner, set_usage_owner
 from core.model_config import MODEL_IS_LOCAL, MODEL_NAME, SEND_PERSONAL_CONTEXT_TO_MODEL
-from memory.database import clear_user_memory
+from memory.database import clear_user_memory, contains_sensitive_secret
 from tools.computer_control import action_from_text, execute_approved_action
 from tools.workspace_files import create_workspace_text_file, find_project_files, parse_note_request
+from tools.order_finder import parse_order_request, run_order_search
 from tools.maps_search import find_map_cards, parse_map_search_request
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -58,9 +57,16 @@ PENDING_MEMORY_CLEAR = {}
 PENDING_WORKSPACE_FILES = {}
 PENDING_SITE_GENERATIONS = {}
 PENDING_MAP_SEARCH = set()
-SITE_REVISE_USERS = set()
+# No Telegram recipients, drafts, or order contents are persisted here.
+ORDER_SEARCH_TASKS = {}
+ORDER_SEARCH_LAST = {}
+ORDER_SEARCH_COOLDOWN = 60
+ORDER_SEARCH_MAX_ACTIVE = 2
+ORDER_SEARCH_WAIT_SECONDS = 120
+SITE_REVISE_USERS = {}
+SITE_GENERATION_TASKS = {}
 PC_CONFIRM_TTL_SECONDS = 90
-SITE_PREVIEW_TTL_SECONDS = 10 * 60
+SITE_BRIEF_TTL_SECONDS = 10 * 60
 MODEL_REQUESTS_PER_MINUTE = 12
 MODEL_REQUEST_WINDOW_SECONDS = 60
 MODEL_REQUEST_TIMES = defaultdict(deque)
@@ -89,6 +95,7 @@ def main_menu():
                 url="https://t.me/addstickers/NOVAAIMotion"
             )
         ],
+        [InlineKeyboardButton(text="🔎 Найти заказы", callback_data="leads")],
         [InlineKeyboardButton(text="📊 Лимиты и токены", callback_data="limits")],
         [InlineKeyboardButton(text="💻 Управление ПК", callback_data="computer_help")]
     ])
@@ -136,11 +143,17 @@ def consume_model_request(user_id):
 async def ensure_search_command_in_menu():
     try:
         commands = await bot.get_my_commands()
-        if not any(command.command == "search" for command in commands):
-            commands.append(BotCommand(command="search", description="Найти компании на картах"))
-            await bot.set_my_commands(commands)
+        existing = {item.command for item in commands}
+        additions = [
+            BotCommand(command=name, description=label)
+            for name, label in (("search", "Найти компании на картах"),
+                                ("leads", "Заказы и черновики откликов"))
+            if name not in existing
+        ]
+        if additions:
+            await bot.set_my_commands([*commands, *additions])
     except Exception as error:
-        print(f"NOVA SEARCH COMMAND MENU ERROR: {error}", flush=True)
+        print(f"NOVA SEARCH COMMAND MENU ERROR: {type(error).__name__}", flush=True)
 
 
 async def process_maps_search(message: Message, raw_request: str):
@@ -185,7 +198,75 @@ async def search_command(message: Message):
     await begin_maps_search(message, argument)
 
 
-async def answer_long_text(message, text, reply_markup=None, limit=3900):
+async def _order_worker(raw_request, user_id):
+    usage_token = set_usage_owner(user_id)
+    try:
+        async with MODEL_REQUEST_SEMAPHORE:
+            return await asyncio.to_thread(run_order_search, raw_request)
+    finally:
+        reset_usage_owner(usage_token)
+
+
+def _order_done(user_id, task):
+    if ORDER_SEARCH_TASKS.get(user_id) is task:
+        ORDER_SEARCH_TASKS.pop(user_id, None)
+    if not task.cancelled():
+        task.exception()  # Observe even if Telegram disconnected or wait timed out.
+
+
+async def offer_order_search(message, raw_request, user_id):
+    if not parse_order_request(raw_request):
+        return False
+    if not is_allowed(user_id):
+        await message.answer("Доступ к NOVA не разрешён.")
+        return True
+    if not is_private_chat(message):
+        await message.answer("Заказы и черновики доступны только в личном чате с NOVA.")
+        return True
+    if len(raw_request) > 400 or contains_sensitive_secret(raw_request):
+        await message.answer("Опиши заказ коротко, до 400 символов, без паролей и ключей API.")
+        return True
+    if user_id in ORDER_SEARCH_TASKS:
+        await message.answer("Поиск уже идёт. Второй не запускаю.")
+        return True
+    if len(ORDER_SEARCH_TASKS) >= ORDER_SEARCH_MAX_ACTIVE:
+        await message.answer("Сейчас обрабатываю другие поиски. Попробуй через минуту.")
+        return True
+    now = time.monotonic()
+    if now - ORDER_SEARCH_LAST.get(user_id, -float("inf")) < ORDER_SEARCH_COOLDOWN:
+        await message.answer("Новый поиск можно запустить раз в минуту.")
+        return True
+    if not consume_model_request(user_id):
+        await message.answer("Слишком много запросов. Попробуй через минуту.")
+        return True
+
+    # No await between checking a free slot and reserving it. A timed-out thread
+    # retains its slot until it exits; retries cannot create orphaned workers.
+    ORDER_SEARCH_LAST[user_id] = now
+    task = asyncio.create_task(_order_worker(raw_request, user_id))
+    ORDER_SEARCH_TASKS[user_id] = task
+    task.add_done_callback(lambda completed: _order_done(user_id, completed))
+    await message.answer("Ищу публичные заказы и готовлю черновики. Заказчикам ничего не отправляю.")
+    try:
+        result = await asyncio.wait_for(asyncio.shield(task), timeout=ORDER_SEARCH_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        result = "Поиск не успел завершиться. Результат не подтверждён. Попробуй позже."
+    except Exception as error:
+        print(f"NOVA LEADS ERROR: {type(error).__name__}", flush=True)
+        result = "Не удалось закончить поиск. Попробуй позже. Сообщения заказчикам не отправлялись."
+    await answer_long_text(message, result, reply_markup=main_menu(), disable_link_preview=True)
+    return True
+
+
+@dp.message(Command("leads"))
+async def leads_command(message: Message):
+    user_id = message.from_user.id if message.from_user else None
+    parts = (message.text or "").split(maxsplit=1)
+    raw_request = "/leads" + (" " + parts[1] if len(parts) == 2 else "")
+    await offer_order_search(message, raw_request, user_id)
+
+
+async def answer_long_text(message, text, reply_markup=None, limit=3900, *, disable_link_preview=False):
     """Send long tool results in Telegram-safe chunks, keeping lines together when possible."""
     chunks = []
     current = ""
@@ -206,36 +287,87 @@ async def answer_long_text(message, text, reply_markup=None, limit=3900):
         await message.answer(
             chunk,
             reply_markup=reply_markup if index == len(chunks) - 1 else None,
+            **({"disable_web_page_preview": True} if disable_link_preview else {}),
         )
 
 
+def _site_generation_done(user_id, task):
+    if SITE_GENERATION_TASKS.get(user_id) is task:
+        SITE_GENERATION_TASKS.pop(user_id, None)
+    if not task.cancelled():
+        error = task.exception()
+        if error is not None:
+            print(f"NOVA SITE DELIVERY ERROR: {type(error).__name__}", flush=True)
+
+
+async def _build_confirmed_site(callback, prompt):
+    # This task is shielded from cancellation of the incoming callback handler.
+    # Until it exits we keep the owner's reservation, including ZIP delivery.
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Собираю сайт по твоему описанию…")
+    status = await callback.message.answer("Создаю сайт по твоему промпту. Это может занять несколько минут…")
+    usage_token = set_usage_owner(callback.from_user.id)
+    try:
+        async with MODEL_REQUEST_SEMAPHORE:
+            try:
+                data, caption = await asyncio.to_thread(build_attachment, prompt)
+            except Exception as error:
+                print(f"NOVA SITE GENERATION ERROR: {type(error).__name__}", flush=True)
+                await status.edit_text(
+                    "ИИ не смог создать сайт. ZIP из шаблона не отправляю. Проверь доступность модели и попробуй снова."
+                )
+                return
+    finally:
+        reset_usage_owner(usage_token)
+    await callback.message.answer_document(BufferedInputFile(data, filename="nova-site.zip"), caption=caption)
+    await status.edit_text("Готово: сайт создан по согласованному запросу и отправлен ZIP-архивом.")
+
+
 async def answer_with_nova(message, prompt, user_id, *, from_app=False):
-    brief = prompt.strip() if user_id in SITE_REVISE_USERS else site_request(prompt, from_app)
-    if user_id in SITE_REVISE_USERS:
-        SITE_REVISE_USERS.discard(user_id)
+    now = time.monotonic()
+    revision = SITE_REVISE_USERS.get(user_id) if is_private_chat(message) else None
+    if revision and revision["expires_at"] <= now:
+        SITE_REVISE_USERS.pop(user_id, None)
+        revision = None
+    brief = site_request(prompt, from_app)
+    if is_private_chat(message) and user_id in SITE_GENERATION_TASKS:
+        if brief is not None or revision or prompt.strip().casefold() in {"/cancel", "отмена", "/отмена"}:
+            await message.answer(
+                "Сайт уже создаётся. Остановить начатый запрос к модели не могу; "
+                "дождись результата, прежде чем запускать новый."
+            )
+            return
+    if revision:
+        update = prompt.strip()
+        if update.casefold() in {"/cancel", "отмена", "/отмена"}:
+            SITE_REVISE_USERS.pop(user_id, None)
+            await message.answer("Изменения отменены. Генерация не запускалась.")
+            return
+        if brief is None:
+            prefix = "заново:"
+            if update.casefold().startswith(prefix):
+                brief = update[len(prefix):].strip()
+            else:
+                brief = revision["prompt"] + "\n\nПравка к описанию: " + update
+
     if brief is not None:
         if not is_private_chat(message):
             await message.answer("Создание сайта доступно в личном чате с NOVA.")
             return
-        if not brief or len(brief) > 2500:
-            await message.answer("Опиши сайт до 2500 символов — цель, стиль, разделы и нужные функции.")
+        if not brief or len(brief) > 2500 or contains_sensitive_secret(brief):
+            await message.answer("Пришли описание до 2500 символов, без паролей и ключей API."
+                                 + (" Чтобы заменить прежний текст, начни с «заново:»." if revision else ""))
             return
-        try:
-            site_type, _ = await asyncio.to_thread(NovaWebBuilder().detect_site_type, brief)
-            image = await asyncio.to_thread(render_design_preview, brief, site_type)
-        except Exception as error:
-            print(f"NOVA SITE PREVIEW ERROR: {error}", flush=True)
-            await message.answer("Не удалось подготовить картинку предпросмотра. Попробуй уточнить описание.")
-            return
-        now = time.monotonic()
+        SITE_REVISE_USERS.pop(user_id, None)
+        # One actionable brief per user; a stale button must not build the old one.
         for token, pending in list(PENDING_SITE_GENERATIONS.items()):
-            if pending["expires_at"] <= now:
+            if pending["expires_at"] <= now or pending["user_id"] == user_id:
                 PENDING_SITE_GENERATIONS.pop(token, None)
         token = secrets.token_urlsafe(8)
         PENDING_SITE_GENERATIONS[token] = {
             "user_id": user_id,
             "prompt": brief,
-            "expires_at": now + SITE_PREVIEW_TTL_SECONDS,
+            "expires_at": now + SITE_BRIEF_TTL_SECONDS,
         }
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✅ Да, генерируй сайт", callback_data=f"site:yes:{token}")],
@@ -244,14 +376,12 @@ async def answer_with_nova(message, prompt, user_id, *, from_app=False):
                 InlineKeyboardButton(text="Отмена", callback_data=f"site:no:{token}"),
             ],
         ])
-        await message.answer_photo(
-            BufferedInputFile(image, filename="nova-site-concept.png"),
-            caption=(
-                f"Предварительный макет: {site_type}.\n\n"
-                "Это концепт внешнего вида, а не готовый сайт. Проверь его и нажми «Да, генерируй сайт»; "
-                "до согласия модель не запускается."
-            ),
+        await message.answer(
+            f"Вот описание, по которому NOVA соберёт сайт:\n\n{brief}\n\n"
+            "Оставить так или изменить? До подтверждения модель не запускается. "
+            "Готовый сайт можно будет посмотреть, открыв index.html из ZIP.",
             reply_markup=keyboard,
+            disable_web_page_preview=True,
         )
         return
 
@@ -505,6 +635,13 @@ async def menu_handler(callback: CallbackQuery):
         return
 
     action = callback.data
+    if action == "leads":
+        if not callback.message or not is_private_chat(callback.message):
+            await callback.answer("Найти заказы можно в личном чате с NOVA.", show_alert=True)
+            return
+        await callback.answer()
+        await offer_order_search(callback.message, "/leads", callback.from_user.id)
+        return
 
     if action and action.startswith("site:"):
         parts = action.split(":", 2)
@@ -516,44 +653,42 @@ async def menu_handler(callback: CallbackQuery):
             return
         pending = PENDING_SITE_GENERATIONS.get(parts[2])
         if not pending or pending["user_id"] != callback.from_user.id:
-            await callback.answer("Макет устарел или принадлежит другому аккаунту.", show_alert=True)
+            await callback.answer("Описание устарело или принадлежит другому аккаунту.", show_alert=True)
             return
         if pending["expires_at"] <= time.monotonic():
             PENDING_SITE_GENERATIONS.pop(parts[2], None)
             await callback.answer("Время согласования истекло. Отправь запрос ещё раз.", show_alert=True)
             return
+        user_id = callback.from_user.id
+        if user_id in SITE_GENERATION_TASKS:
+            await callback.answer("Сайт уже создаётся. Дождись результата.", show_alert=True)
+            return
         PENDING_SITE_GENERATIONS.pop(parts[2], None)
-        await callback.message.edit_reply_markup(reply_markup=None)
         if parts[1] == "no":
+            await callback.message.edit_reply_markup(reply_markup=None)
             await callback.answer("Отменено.")
             await callback.message.answer("Остановлено. Генерация сайта не запускалась.")
             return
         if parts[1] == "edit":
-            SITE_REVISE_USERS.add(callback.from_user.id)
+            SITE_REVISE_USERS[user_id] = {
+                "prompt": pending["prompt"], "expires_at": time.monotonic() + SITE_BRIEF_TTL_SECONDS,
+            }
+            await callback.message.edit_reply_markup(reply_markup=None)
             await callback.answer("Жду обновлённый запрос.")
-            await callback.message.answer("Напиши новый промпт сайта одним сообщением. Я снова покажу макет и подожду согласия.")
+            await callback.message.answer("Что изменить в описании? Напиши только правку. Чтобы полностью заменить описание, начни с «заново:». Отмена: /cancel.")
             return
-        if not consume_model_request(callback.from_user.id):
+        if not consume_model_request(user_id):
+            await callback.message.edit_reply_markup(reply_markup=None)
             await callback.answer("Слишком много запросов. Подожди минуту.", show_alert=True)
-            await callback.message.answer("Лимит запросов исчерпан; макет сохранён только в чате. Отправь запрос заново через минуту.")
+            await callback.message.answer("Лимит запросов исчерпан; описание осталось в чате. Отправь запрос заново через минуту.")
             return
-        await callback.answer("Запускаю генерацию по согласованному макету…")
-        status = await callback.message.answer("Создаю сайт по твоему промпту. Это может занять несколько минут…")
-        usage_token = set_usage_owner(callback.from_user.id)
-        try:
-            async with MODEL_REQUEST_SEMAPHORE:
-                try:
-                    data, caption = await asyncio.to_thread(build_attachment, pending["prompt"])
-                except Exception as error:
-                    print(f"NOVA SITE GENERATION ERROR: {error}", flush=True)
-                    await status.edit_text(
-                        "ИИ не смог создать сайт. ZIP из шаблона не отправляю. Проверь доступность модели и попробуй снова."
-                    )
-                    return
-        finally:
-            reset_usage_owner(usage_token)
-        await callback.message.answer_document(BufferedInputFile(data, filename="nova-site.zip"), caption=caption)
-        await status.edit_text("Готово: сайт создан по согласованному запросу и отправлен ZIP-архивом.")
+        # Reserve synchronously before any await. The user's confirmed task is
+        # independent of incoming callback-handler lifetime and cannot overlap
+        # with a second confirmed generation by the same user.
+        task = asyncio.create_task(_build_confirmed_site(callback, pending["prompt"]))
+        SITE_GENERATION_TASKS[user_id] = task
+        task.add_done_callback(lambda completed: _site_generation_done(user_id, completed))
+        await asyncio.shield(task)
         return
 
 
@@ -683,6 +818,7 @@ async def menu_handler(callback: CallbackQuery):
             "включи историю — сохранять последние сообщения для контекста\n"
             "выключи историю — прекратить сохранение диалога\n"
             "забудь <точный текст> — удалить заметку\n"
+            "/leads — найти публичные заказы и подготовить отклики\n"
             "/search — карточки организаций на Яндекс Картах и 2ГИС\n"
             "Формат: салон красоты | Уфа | 20\n"
             "удали мою историю — запросить удаление заметок и истории\n"
@@ -755,6 +891,8 @@ async def handle_web_app_data(message: Message):
         await message.answer("Запрос должен содержать от 1 до 2000 символов.")
         return
 
+    if await offer_order_search(message, prompt.strip(), message.from_user.id):
+        return
     if await offer_memory_clear(message, prompt.strip(), message.from_user.id):
         return
 
@@ -794,6 +932,9 @@ async def handle_message(message: Message):
         await process_maps_search(message, message.text.strip())
         return
 
+    if await offer_order_search(message, message.text.strip(), message.from_user.id):
+        return
+
     if text in {"/limits", "лимиты", "лимиты nova"}:
         await message.answer(format_usage_report(message.from_user.id), reply_markup=main_menu())
         return
@@ -818,6 +959,7 @@ async def handle_message(message: Message):
             "запомни ... — сохранить личную заметку\n"
             "включи историю / выключи историю — управление контекстом диалогов\n"
             "забудь <точный текст> — удалить заметку\n"
+            "/leads — найти публичные заказы и подготовить отклики\n"
             "/search — карточки организаций на Яндекс Картах и 2ГИС\n"
             "Формат: салон красоты | Уфа | 20\n"
             "управление компьютером — доступные действия и подтверждение"

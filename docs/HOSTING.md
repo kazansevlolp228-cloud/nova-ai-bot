@@ -22,6 +22,7 @@
 | `NOVA_MODEL_NAME` | Точное имя модели, которое ожидает выбранный API |
 | `NOVA_MODEL_API_KEY` | Ключ API; секретная переменная, не часть URL |
 | `NOVA_MODEL_TIMEOUT_SECONDS` | Тайм-аут модели, от 10 до 300 секунд; по умолчанию 120 |
+| `NOVA_ORDER_SOURCES` | Необязательно: `workspace,freelance_ru` (публичные каталоги, без ключа поиска); `fl_rss` можно добавить при доступности |
 | `NOVA_DATA_DIR` | Bothost автоматически использует `/app/data`, если переменная не задана; можно явно указать `/app/data` |
 | `NOVA_WORKSPACE_ROOT` | Необязательно: `nova_workspace`; относительный путь будет создан внутри `NOVA_DATA_DIR` |
 | `NOVA_SEND_PERSONAL_CONTEXT_TO_MODEL` | Оставить `false`, если не нужно отправлять заметки и историю внешней модели |

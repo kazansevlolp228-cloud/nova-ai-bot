@@ -1,5 +1,4 @@
 import re
-from html import escape
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,9 +8,14 @@ from core.web_builder.builder import NovaWebBuilder
 from core.model_config import ZVENO_KEY_MISSING
 
 
+# Natural requests for an actual build, not questions about making a website.
 SITE_COMMAND = re.compile(
-    r"^(?:пожалуйста[, ]+)?(?:создай|сделай|сгенерируй|собери|разработай|напиши|сверстай)"
-    r"\s+(?:(?:мне|нам|простой|новый|современный|адаптивный|красивый|премиальный)\s+)*"
+    r"^(?:пожалуйста[, ]+)?(?:"
+    r"(?:создай|сделай|сгенерируй|собери|разработай|напиши|сверстай)"
+    r"|(?:давай\s+(?:создадим|сделаем|разработаем))"
+    r"|(?:(?:мне|нам)\s+)?(?:нужно|надо|хочу)\s+(?:создать|сделать|собрать|разработать)"
+    r"|(?:(?:мне|нам)\s+)?(?:хочу|нужен|нужна|нужно)"
+    r")\s+(?:(?:мне|нам|простой|новый|современный|адаптивный|красивый|премиальный|уникальный)\s+)*"
     r"(?:веб[- ]?сайт|сайт|лендинг|интернет[- ]магазин|портфолио)\b", re.I
 )
 APP_PREFIXES = (
@@ -34,37 +38,6 @@ def site_request(text, from_app=False):
     return None
 
 
-def starter_page(prompt, kind):
-    quoted_name = re.search(r'[«"]([^»"]{1,90})[»"]', prompt)
-    if quoted_name:
-        title = quoted_name[1]
-    else:
-        subject = SITE_COMMAND.sub("", prompt).strip(" .,:—-")
-        title = re.sub(r"^для\s+", "", subject, flags=re.I).splitlines()[0][:90] if subject else kind
-    sections = {
-        "Интернет-магазин": ("Каталог", "Доставка", "Контакты"),
-        "Портфолио": ("Работы", "Обо мне", "Контакты"),
-        "Блог или медиа": ("Публикации", "Темы", "Об авторе"),
-    }.get(kind, ("О проекте", "Предложения", "Контакты"))
-    links = " ".join(f'<a href="#s{i}">{name}</a>' for i, name in enumerate(sections))
-    cards = "".join(
-        f'<section id="s{i}"><h2>{name}</h2><p>Добавьте содержание раздела «{name}».</p></section>'
-        for i, name in enumerate(sections)
-    )
-    return f"""<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{escape(title)}</title><style>
-*{{box-sizing:border-box}}html{{scroll-padding-top:2rem}}body{{margin:0;background:#f8f6f1;color:#182722;font:1rem/1.6 system-ui,sans-serif}}
-header,main,footer{{width:min(94%,64rem);margin:auto}}nav{{display:flex;flex-wrap:wrap;gap:1.4rem;padding:1.4rem 0}}
-a{{color:#205847}}h1{{line-height:1.04;font-size:clamp(2.4rem,8vw,5.5rem);margin:.3em 0;overflow-wrap:anywhere}}
-article{{padding:clamp(1.5rem,5vw,4rem);background:#dcebdd;border-radius:1.4rem}}
-.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:1rem;margin:1rem 0}}
-section{{background:white;border-radius:1rem;padding:1.3rem}}footer{{padding:1rem 0;color:#43594f}}
-</style></head><body><header><nav>{links}</nav></header><main><article><small>{escape(kind)}</small>
-<h1>{escape(title)}</h1><p>{escape(prompt)}</p><a href="#s0">{sections[0]} ↓</a></article>
-<div class="cards">{cards}</div></main><footer>Черновик для редактирования · NOVA</footer></body></html>"""
-
-
 def build_attachment(prompt):
     if ZVENO_KEY_MISSING:
         raise RuntimeError("ИИ-провайдер не настроен: сайт нельзя сгенерировать без модели.")
@@ -75,12 +48,15 @@ def build_attachment(prompt):
         if not isinstance(result, Path):
             detail = str(result).strip() if result else "модель вернула пустой результат"
             raise RuntimeError(f"Модель не создала файлы сайта: {detail[:280]}")
+        names = ("index.html", "style.css", "script.js")
+        if not all((result / name).is_file() and (result / name).stat().st_size for name in names):
+            raise RuntimeError("Модель не создала все три файла сайта; архив не отправлен.")
         with ZipFile(archive, "w", ZIP_DEFLATED) as package:
-            for name in ("index.html", "style.css", "script.js"):
-                path = result / name
-                if path.is_file():
-                    package.write(path, name)
-            if not (result / "index.html").is_file():
-                raise RuntimeError("Модель не создала index.html; архив не отправлен.")
-            caption = "Сайт создан по согласованному описанию. Распакуй архив и открой index.html."
+            for name in names:
+                package.write(result / name, name)
+        caption = (
+            "Сайт сгенерирован по согласованному описанию. "
+            "Проведена статическая проверка файлов; внешний вид и функции в браузере не проверены. "
+            "Распакуй архив и открой index.html."
+        )
     return archive.getvalue(), caption
