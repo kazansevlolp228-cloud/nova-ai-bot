@@ -159,7 +159,8 @@ class MiniApiTests(unittest.IsolatedAsyncioTestCase):
         for path, mime in [
             ("app.js?v=6", "application/javascript"),
             ("styles.css?v=6", "text/css"),
-            ("leads.js?v=4", "application/javascript"),
+            ("leads.js?v=9", "application/javascript"),
+            ("company-draft.js?v=1", "application/javascript"),
             ("leads.css?v=1", "text/css"),
             ("nova-tech-hero.webp", "image/webp"),
         ]:

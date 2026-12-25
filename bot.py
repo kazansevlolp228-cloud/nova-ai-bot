@@ -1084,7 +1084,7 @@ async def menu_handler(callback: CallbackQuery):
         response = (
             "ℹ️ Команды NOVA AI\n\n"
             "/start — главное меню\n"
-            "PDF до 5 МБ — отправь файлом в личный чат, извлеку доступный текст локально\n"
+            "PDF до 5 МБ — извлекаю доступный текст локально; длинный текст отправлю TXT. Скан и фото пока не распознаю (OCR не подключён).\n"
             "память — показать сохранённые факты\n"
             "запомни ... — сохранить личную заметку\n"
             "включи историю — сохранять последние сообщения для контекста\n"
@@ -1199,13 +1199,30 @@ async def _pdf_job(message):
     except Exception:
         await message.answer("Не удалось обработать PDF. Попробуй отправить корректный файл меньшего размера.")
         return
-    summary = f"Извлекла текст локально из {result['processed_pages']} из {result['total_pages']} страниц."
+    nonempty = result["processed_pages"] - result["empty_pages"]
+    summary = (
+        f"Просмотрела локально {result['processed_pages']} из {result['total_pages']} страниц. "
+        f"Текст найден на {nonempty} страницах."
+    )
     if result["truncated"]:
         summary += " Показан фрагмент: до 10 страниц и 12 000 символов."
     if result["empty_pages"]:
         summary += f" Страниц без извлекаемого текста: {result['empty_pages']} (OCR не подключён)."
-    await message.answer(summary + " Не передаю документ ИИ и не сохраняю его в памяти NOVA.")
-    await answer_long_text(message, result["text"], disable_link_preview=True, reply_markup=main_menu())
+    summary += " Не передаю документ ИИ и не сохраняю его в памяти NOVA."
+    text = result["text"]
+    if len(text.encode("utf-16-le")) // 2 > 3900:
+        # Keep the entire bounded result in one copyable text file rather
+        # than fragmenting it across several Telegram messages. No local file
+        # is created, and the original PDF filename is never reused.
+        await message.answer_document(
+            BufferedInputFile(text.encode("utf-8"), filename="nova-pdf-text.txt"),
+            caption=summary + " В TXT находится весь извлечённый фрагмент.",
+            reply_markup=main_menu(),
+        )
+    else:
+        await message.answer(summary)
+        await answer_long_text(message, text, disable_link_preview=True, reply_markup=main_menu())
+
 
 
 def _pdf_done(user_id, task):
@@ -1228,7 +1245,7 @@ async def handle_pdf_document(message: Message):
     filename = (document.file_name or "").casefold()
     mime = (document.mime_type or "").casefold()
     if not (filename.endswith(".pdf") or mime == "application/pdf"):
-        await message.answer("Пока доступно извлечение текста только из PDF. Фото, голосовые и другие документы ещё не подключены.")
+        await message.answer("Пока читаю только PDF с текстовым слоем. Фото, сканы и голосовые не распознаю. Если текст в PDF можно выделить и скопировать, отправь его файлом.")
         return
     if not isinstance(document.file_size, int) or not 1 <= document.file_size <= PDF_MAX_BYTES:
         await message.answer("Пришли PDF размером до 5 МБ.")
@@ -1255,7 +1272,7 @@ async def handle_message(message: Message):
         return
 
     if not message.text:
-        await message.answer("Отправь текст или PDF до 5 МБ. Фото и голосовые пока не поддерживаются.")
+        await message.answer("Отправь текст или PDF с текстовым слоем до 5 МБ. Фото и сканы пока не распознаю: OCR не подключён.")
         return
 
     text = message.text.strip().lower()
@@ -1297,7 +1314,7 @@ async def handle_message(message: Message):
         response = (
             "ℹ️ Команды NOVA AI\n\n"
             "/start — главное меню\n"
-            "PDF до 5 МБ — отправь файлом в личный чат, извлеку доступный текст локально\n"
+            "PDF до 5 МБ — извлекаю доступный текст локально; длинный текст отправлю TXT. Скан и фото пока не распознаю (OCR не подключён).\n"
             "память — показать сохранённые факты\n"
             "запомни ... — сохранить личную заметку\n"
             "включи историю / выключи историю — управление контекстом диалогов\n"

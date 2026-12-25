@@ -2,7 +2,9 @@
 import asyncio
 import importlib
 import io
+import json
 import os
+import subprocess
 import unittest
 from unittest.mock import patch, AsyncMock
 
@@ -52,6 +54,27 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(PdfInputError,"паролем"):
             extract_pdf_text(pdf_bytes(encrypted=True))
 
+    def test_worker_unicode_output_bound_and_metadata_validation(self):
+        # Supplementary Unicode uses 12 bytes per codepoint in JSON escapes.
+        valid = {"text": "📄"*10000, "total_pages": 2, "processed_pages": 1,
+                 "empty_pages": 0, "truncated": True}
+        def complete(payload):
+            return subprocess.CompletedProcess([],0,json.dumps(payload,ensure_ascii=True).encode(),b"")
+        self.assertGreater(len(complete(valid).stdout),100000)
+        with patch("tools.pdf_extract.subprocess.run",return_value=complete(valid)):
+            self.assertEqual(len(extract_pdf_text(b"%PDF-1.6")["text"]),10000)
+        for payload in [
+            {"text":"ok"},
+            dict(valid, processed_pages=True),
+            dict(valid, empty_pages=1),
+            dict(valid, truncated=False),
+            dict(valid, text="\ud800"),
+            {"error":[]},
+        ]:
+            with self.subTest(payload=str(payload)[:120]), patch("tools.pdf_extract.subprocess.run",return_value=complete(payload)):
+                with self.assertRaises(PdfInputError):
+                    extract_pdf_text(b"%PDF-1.6")
+
     def test_magic_corruption_and_size(self):
         for data in [b"not a pdf",b"%PDF-1.6\ninvalid", b"%PDF-"+b"x"*MAX_BYTES]:
             with self.subTest(length=len(data)), self.assertRaises(PdfInputError):
@@ -79,10 +102,16 @@ class TelegramPdfRoutes(unittest.IsolatedAsyncioTestCase):
                 raise AssertionError("Unexpected network request")
                 yield
             async def make_request(self,bot,method,timeout=None):
-                if method.__api_method__!="sendMessage":
+                if method.__api_method__ not in {"sendMessage","sendDocument"}:
                     raise AssertionError("Unexpected outbound action")
                 sent.append(method)
-                return Message.model_validate({"message_id":100+len(sent),"date":1,"chat":{"id":method.chat_id,"type":"private"},"text":method.text},context={"bot":bot})
+                result = {"message_id":100+len(sent),"date":1,"chat":{"id":method.chat_id,"type":"private"}}
+                if method.__api_method__ == "sendMessage":
+                    result["text"] = method.text
+                else:
+                    result["caption"] = method.caption
+                    result["document"] = {"file_id":"synthetic-txt","file_unique_id":"unique-txt","file_name":"nova-pdf-text.txt"}
+                return Message.model_validate(result,context={"bot":bot})
         client=Bot("123456:synthetic",session=Session())
         async def download(file_id,destination,timeout):
             self.assertEqual(file_id,"synthetic-id")
@@ -107,4 +136,20 @@ class TelegramPdfRoutes(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.b.PDF_TASKS)
             await dispatch()
             dl.assert_awaited_once()
+            # Long output must be a complete UTF-8 document, in the same private
+            # chat only, with no AI, filesystem write or split result messages.
+            self.b.PDF_LAST.clear()
+            sent.clear()
+            payload = pdf_bytes("Long invoice line "+("x"*4500))
+            await dispatch(size=len(payload))
+            self.assertEqual(dl.await_count,2)
+            self.assertTrue(all(m.chat_id==71 for m in sent))
+            docs = [m for m in sent if m.__api_method__=="sendDocument"]
+            self.assertEqual(len(docs),1)
+            self.assertEqual(docs[0].document.filename,"nova-pdf-text.txt")
+            self.assertIn("Long invoice line",docs[0].document.data.decode("utf-8"))
+            self.assertIn("x"*4500,docs[0].document.data.decode("utf-8"))
+            self.assertIn("не сохраняю",docs[0].caption)
+            self.assertEqual(len(sent),2) # progress + attachment, not 4 text bubbles
+            self.assertFalse(self.b.PDF_TASKS)
         await client.session.close()

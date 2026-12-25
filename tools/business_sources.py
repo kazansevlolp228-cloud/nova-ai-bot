@@ -20,6 +20,8 @@ import re
 import socket
 import time
 from urllib.error import HTTPError, URLError
+from datetime import date
+from core.source_status import configured_demo_expiry
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -250,6 +252,11 @@ def find_business_candidates(niche, city, count=5, source='2gis', missing_site=T
     if not key:
         return _result('API-ключ 2ГИС не подключён. Демо-ключ выдаётся в личном кабинете один раз на месяц '
                        'для тестирования. Пока открой официальный поиск вручную.', links)
+    if mode == 'test':
+        expiry = configured_demo_expiry()
+        if expiry and expiry < date.today():
+            return _result('По указанной в настройках дате срок демо-ключа 2ГИС истёк. '
+                           'Проверка API остановлена. Открой кабинет 2ГИС.', links)
     if mode not in ('test', 'licensed'):
         return _result('2ГИС доступен вручную. API включается только в явно выбранном тестовом режиме '
                        'или при лицензии, разрешающей такой показ данных в NOVA.', links)

@@ -13,9 +13,10 @@
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css?v=6">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="leads.css?v=2">
+  <link rel="stylesheet" href="leads.css?v=3">
   <script src="app.js?v=6" defer></script>
-  <script src="leads.js?v=7" defer></script>
+  <script src="company-draft.js?v=1" defer></script>
+  <script src="leads.js?v=9" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -83,7 +84,7 @@
             <label for="lead-query">Что нужно клиентам
               <input id="lead-query" name="query" type="text" maxlength="150" value="Сайты, Telegram-боты и автоматизация" placeholder="Например, сайты для кафе">
             </label>
-            <div class="lead-source-line"><span>Источники</span><b>Публичные заявки</b><small>Workspace, Freelance.ru и подключённые открытые источники</small></div>
+            <div class="lead-source-line"><span>Источники</span><b>Публичные заявки</b><small>Workspace, Freelance.ru и подключённые открытые источники</small><span id="lead-order-source-state" class="lead-source-current">Статус подключения обновится при открытии поиска.</span><div id="lead-order-source-links" class="lead-actions"></div></div>
           </div>
           <div id="lead-business-fields" class="lead-fields" hidden>
             <label for="lead-niche">Ниша
@@ -97,18 +98,29 @@
                 <option value="osm">OpenStreetMap (локальный снимок)</option><option value="2gis">2ГИС</option><option value="yandex_maps">Яндекс Карты</option><option value="yandex_services">Яндекс Исполнители</option>
               </select>
             </label>
+            <div class="lead-source-line" id="lead-selected-source" aria-live="polite">
+              <span>Подключение</span>
+              <b id="lead-selected-source-label">Проверяется при открытии поиска</b>
+              <small id="lead-selected-source-detail">NOVA не обещает выдачу карточек без подтверждённого доступа к источнику.</small>
+            </div>
             <label for="lead-website">Сайт в источнике
               <select id="lead-website"><option value="all">Все компании</option><option value="listed">Сайт указан</option><option value="missing" selected>Сайт не указан</option></select>
             </label>
             <p class="lead-note">Сайт не указан в справочнике ≠ сайта нет. Карточка организации не означает, что она ищет разработчика. Без разрешённого подключения доступны официальные ссылки и проверка статуса API.</p>
           </div>
           <label for="lead-count">Количество результатов<select id="lead-count" name="count"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option><option>6</option><option>7</option><option>8</option><option>9</option><option>10</option></select></label>
-          <button id="lead-search" class="lead-search" type="submit"><span>Найти</span><span aria-hidden="true">↗</span></button>
+          <button id="lead-search" class="lead-search" type="submit"><span id="lead-search-label">Найти</span><span aria-hidden="true">↗</span></button>
           <p class="lead-note">Готовые публичные заказы и черновики сохраняются в NOVA и отправляются только в твой личный чат с ботом. Организации из справочников не сохраняются. Заказчикам NOVA не пишет.</p>
         </form>
         <div id="lead-status" class="lead-status" role="status" aria-live="polite"></div>
         <div id="lead-delivery" class="lead-delivery" role="status" aria-live="polite" hidden></div>
         <section id="lead-results" class="lead-results" aria-label="Результаты поиска"></section>
+        <details id="lead-source-overview" class="lead-source-overview" open>
+          <summary>Подключения и источники <span aria-hidden="true">⌄</span></summary>
+          <p class="lead-note">Статус показывает настройки NOVA, а не гарантирует выдачу клиентов, действующий доступ или наличие заявок. Проверка API выполняется только по твоей кнопке.</p>
+          <div class="lead-source-overview-head"><span id="lead-source-status-message" role="status" aria-live="polite">Пока статус не проверен.</span><button type="button" class="text-link" id="lead-source-refresh">Обновить ↻</button></div>
+          <div id="lead-source-list" class="lead-source-list"></div>
+        </details>
         <section id="lead-history" class="lead-history" aria-labelledby="lead-history-title">
           <div class="lead-history-head"><h2 id="lead-history-title">История заказов</h2><button id="lead-history-refresh" class="text-link" type="button">Обновить ↻</button></div>
           <p class="lead-note">Здесь сохраняются недавние поиски публичных заказов. Можно восстановить результаты после закрытия Mini App, не запуская поиск заново.</p>
@@ -120,6 +132,14 @@
           <p class="lead-note">Если выбрал организацию сам, укажи её публичное название и нишу. Не вставляй личные контакты. Сведения не проверяются и не отправляются на сервер. Чтобы сохранить ручной черновик, скопируй или скачай его вручную.</p>
           <label for="lead-company-name">Публичное название компании<input id="lead-company-name" maxlength="100" placeholder="Например, мастерская «Вектор»"></label>
           <label for="lead-company-category">Ниша компании<input id="lead-company-category" maxlength="80" placeholder="Например, шиномонтаж"></label>
+          <label for="lead-company-observation">Твоя проверка сайта
+            <select id="lead-company-observation">
+              <option value="unknown" selected>Не проверял</option>
+              <option value="existing">Сам открыл сайт компании</option>
+              <option value="not_found">Сам искал, но не нашёл сайт</option>
+            </select>
+          </label>
+          <p class="lead-note">Отсутствие ссылки в справочнике или результат поиска не доказывают, что сайта нет.</p>
           <button type="button" class="lead-manual-link" id="lead-company-make-draft">Подготовить черновик для проверки</button>
           <p id="lead-company-status" class="lead-note" role="status" aria-live="polite"></p>
           <div id="lead-company-draft"></div>

@@ -19,6 +19,7 @@ from urllib.parse import parse_qsl, urlsplit
 from aiohttp import web
 
 from core.lead_history import request_digest, stored_order_result
+from core.source_status import source_status
 
 AUTH_MAX_AGE = 3600
 AUTH_CLOCK_SKEW = 60
@@ -211,6 +212,7 @@ _PUBLIC_MINIAPP_ASSETS = {
     "app.js": "application/javascript",
     "styles.css": "text/css",
     "leads.js": "application/javascript",
+    "company-draft.js": "application/javascript",
     "leads.css": "text/css",
     "nova-tech-hero.webp": "image/webp",
 }
@@ -223,7 +225,7 @@ _MINIAPP_CSP = (
 
 
 def _mount_public_miniapp(app):
-    """Serve only six reviewed public assets. No generic filesystem routes."""
+    """Serve only reviewed public assets. No generic filesystem routes."""
     folder = Path(__file__).resolve().parents[1] / "miniapp"
     assets = {}
     for filename, mime in _PUBLIC_MINIAPP_ASSETS.items():
@@ -276,7 +278,7 @@ def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=No
 
     @web.middleware
     async def origin_guard(request, handler):
-        if request.path not in ("/api/leads", "/api/leads/history"):
+        if request.path not in ("/api/leads", "/api/leads/history", "/api/leads/status"):
             # The bundled HTML/assets contain no authenticated data. The
             # strict CORS gate only protects the signed API.
             return await handler(request)
@@ -444,6 +446,17 @@ def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=No
         except Exception as err:
             return reply_error(err)
 
+    async def list_source_status(request):
+        try:
+            # Uses the exact same auth boundary; no external API or history
+            # call, and no secret values in the response.
+            await read_authenticated(request)
+            return json_reply(source_status())
+        except (web.HTTPRequestEntityTooLarge, MiniApiError) as err:
+            return reply_error(err)
+        except Exception as err:
+            return reply_error(err)
+
     async def stop_jobs(_app):
         if jobs:
             _, pending = await asyncio.wait(tuple(jobs), timeout=5)
@@ -459,6 +472,8 @@ def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=No
     app.router.add_options("/api/leads", options)
     app.router.add_post("/api/leads/history", list_history)
     app.router.add_options("/api/leads/history", options)
+    app.router.add_post("/api/leads/status", list_source_status)
+    app.router.add_options("/api/leads/status", options)
     app.on_cleanup.append(stop_jobs)
     app.router.add_get("/healthz", health)
     _mount_public_miniapp(app)

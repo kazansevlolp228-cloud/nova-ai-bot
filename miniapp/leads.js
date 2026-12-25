@@ -5,6 +5,7 @@
   const tg=window.Telegram?.WebApp, status=$("lead-status"), results=$("lead-results"), search=$("lead-search"), count=$("lead-count"), source=$("lead-source");
   const manual=$("lead-manual-draft"), pasted=$("lead-pasted-request");
   let active=null, seq=0, cooldown=0;
+  let sourceConfig=null, sourceBusy=false, sourceCheckedAt=0;
   let historyBusy=false, historyTimer=null, openSavedId="", historyPollUntil=0;
   const mode=()=>form.querySelector('input[name="lead-kind"]:checked')?.value||"business";
   const clean=(v,n=1000)=>typeof v==="string"?v.trim().slice(0,n):"";
@@ -21,8 +22,8 @@
         const rules={"workspace.ru":/^\/tenders\/[a-z\d][a-z\d-]*-\d+\/?$/i,"freelance.ru":/^\/task\/view\/\d+\/?$/,"fl.ru":/^\/projects\/\d+(?:\/[^/]+)?\/?$/,"freelancehunt.com":/^\/(?:[a-z]{2}\/)?project\/[^/]+\/\d+\.html\/?$/,"kwork.ru":/^\/projects\/\d+(?:\/[^/]+)?\/?$/,"weblancer.net":/^\/(?:[a-z]{2}\/)?freelance\/[^/]+\/[^/]+-\d+\/?$/,"freelansim.ru":/^\/tasks\/\d+\/?$/,"freelance.habr.com":/^\/tasks\/\d+\/?$/};
         if(!rules[h]?.test(p))return "";u.search="";u.hash="";return u.href;
       }
-      const ok=(h==="2gis.ru"&&(p.startsWith("/search/")||/^\/(?:[a-z0-9-]+\/)?firm\/\d+\/?$/.test(p)))||
-        (h==="dev.2gis.ru"&&p==="/")||(h==="platform.2gis.ru"&&p.replace(/\/$/,"")==="/ru")||(h==="docs.2gis.com"&&p.replace(/\/$/,"")==="/platform-manager/demo-key")||
+      const ok=(h==="2gis.ru"&&(p==="/"||p.startsWith("/search/")||/^\/(?:[a-z0-9-]+\/)?firm\/\d+\/?$/.test(p)))||
+        (h==="workspace.ru"&&p==="/tenders/")||(h==="freelance.ru"&&p==="/task")||(h==="dev.2gis.ru"&&p==="/")||(h==="platform.2gis.ru"&&p.replace(/\/$/,"")==="/ru")||(h==="docs.2gis.com"&&p.replace(/\/$/,"")==="/platform-manager/demo-key")||
         (h==="uslugi.yandex.ru"&&p==="/")||(h==="yandex.ru"&&["/maps/","/maps","/support/uslugi-masters/ru/orders","/dev/tariffs/doc/ru/geosearch/terms/"].includes(p))||
         (h==="openstreetmap.org"&&(/^\/(node|way|relation)\/\d+\/?$/.test(p)||["/copyright","/copyright/","/search","/"].includes(p)));
       return ok?u.href:"";
@@ -83,8 +84,9 @@
        c.draft_for_review===true && isVerifiedOsmObject){
       const b=elem("button","lead-action","Подготовить черновик для проверки");b.type="button";
       b.onclick=()=>{b.disabled=true;const name=clean(c.name||c.title,100), category=clean(c.category,100);if(!name||privateText(name+" "+category)){b.textContent="Не удалось безопасно подготовить текст";return;}
-        const draft=`Здравствуйте! Подскажите, актуально ли для «${name}» улучшение сайта или онлайн-записи? Если интересно, могу обсудить задачу и предложить варианты.\n`;
-        a.append(elem("p","lead-meta","Интерес организации и согласие на обращение не подтверждены. Проверь уместность контакта перед ручным использованием."),draftBox(draft.trim(),"Локальный черновик по карточке (без ИИ)"));};a.append(b);
+        const result=window.NOVACompanyDraft?.createCompanyDraft({name,category,observation:"unknown"});
+        if(!result?.ok){b.textContent="Не удалось безопасно подготовить текст";return;}
+        a.append(elem("p","lead-meta","Интерес организации и согласие на обращение не подтверждены. Проверь уместность контакта перед ручным использованием."),draftBox(result.text,"Локальный черновик по карточке (без ИИ)"));};a.append(b);
     }
     return a;
   }
@@ -184,13 +186,93 @@
   document.querySelectorAll('[data-screen-link="leads"]').forEach(el=>el.addEventListener("click",()=>{historyPollUntil=0;refreshHistory();}));
   document.addEventListener?.("visibilitychange",()=>{if(document.visibilityState==="visible"&&$("screen-leads")?.classList.contains("active"))refreshHistory();});
 
+  const SOURCE_META={
+    orders:{name:"Готовые заказы",url:""},
+    "2gis":{name:"2ГИС",url:"https://2gis.ru/"},
+    yandex_maps:{name:"Яндекс Карты",url:"https://yandex.ru/maps/"},
+    yandex_services:{name:"Яндекс Исполнители",url:"https://uslugi.yandex.ru/"},
+    osm:{name:"OpenStreetMap",url:"https://www.openstreetmap.org/"}
+  };
+  const SOURCE_STATES=new Set(["configured","test_configured","test_expired","license_required","manual","snapshot_configured","snapshot_missing","not_configured"]);
+  function statusEndpoint(){const base=endpoint();if(!base)return "";try{return new URL("/api/leads/status",base).href;}catch{return "";}}
+  function sourceEntry(key){
+    const value=sourceConfig?.[key];
+    return value&&SOURCE_STATES.has(value.state)?value:null;
+  }
+  function updateSourceUI(){
+    const business=mode()==="business", selected=sourceEntry(source.value), orders=sourceEntry("orders");
+    const overview=$("lead-source-overview");if(overview)overview.hidden=!business;
+    const label=$("lead-selected-source-label"),detail=$("lead-selected-source-detail"),cta=$("lead-search-label"),ready=$("lead-order-source-state");
+    if(label)label.textContent=selected?clean(selected.label,100)||"Статус неизвестен":"Статус пока не подтверждён";
+    if(detail)detail.textContent=selected?clean(selected.detail,450)||"Проверь условия подключения.":"Не удалось получить подтверждение от NOVA. Можно открыть официальный источник.";
+    if(ready)ready.textContent=orders?([clean(orders.label,100),clean(orders.detail,350)].filter(Boolean).join(" · ")): "Подключение не подтверждено; результат будет проверен при поиске.";
+    const orderLinks=$("lead-order-source-links");
+    if(orderLinks){orderLinks.replaceChildren();if(!business && orders?.available!==true){
+      const links=Array.isArray(orders?.manual_links)?orders.manual_links.slice(0,4):[{url:"https://workspace.ru/tenders/",label:"Workspace"},{url:"https://freelance.ru/task",label:"Freelance.ru"}];
+      for(const item of links){const a=link(item?.url,clean(item?.label,80)||"Открыть источник ↗");if(a)orderLinks.append(a);}
+    }}
+    if(cta)cta.textContent=!business?"Найти открытые заказы":selected?.action==="check"&&selected.state==="test_configured"?"Проверить API":
+      selected?.available===true&&selected.action==="search"?"Найти компании":source.value==="osm"?"Проверить наличие данных":"Получить ссылку поиска";
+  }
+  function selectAndCheck(key){
+    if(key!=="2gis"||sourceEntry(key)?.state!=="test_configured")return;
+    if(active)return;
+    source.value=key;invalidateResults();updateForm();
+    if(form.reportValidity?.()===false){$("lead-niche")?.focus();return;}
+    // A check only starts on this explicit user action; the metadata endpoint
+    // itself never contacts 2GIS or a directory provider.
+    form.requestSubmit?.();
+  }
+  function renderSourceOverview(data){
+    const list=$("lead-source-list"),message=$("lead-source-status-message");if(!list||!message)return;
+    list.replaceChildren();
+    message.textContent=sourceConfig?clean(data?.note,220)||"Настройки получены от NOVA.": "Статус подключения не подтверждён.";
+    for(const key of ["2gis","yandex_maps","yandex_services","osm"]){
+      const entry=sourceEntry(key),meta=SOURCE_META[key];
+      const row=elem("article","lead-source-item"),head=elem("div","lead-source-item-head");
+      const badge=elem("span","lead-source-item-state",entry?clean(entry.label,80)||"Статус неизвестен":"Не подтверждён");
+      badge.dataset.tone=entry?.available===true?"ready":entry?.state==="test_configured"?"test":"neutral";
+      head.append(elem("b","",meta.name),badge);row.append(head);
+      row.append(elem("p","",entry?clean(entry.detail,450)||"Проверь условия доступа.":"Автоматический доступ не подтверждён."));
+      if(entry?.expires_at&&/^\d{4}-\d{2}-\d{2}$/.test(entry.expires_at))row.append(elem("p","","Срок демо-ключа по настройкам: "+entry.expires_at));
+      if(entry?.state==="test_configured"&&entry.action==="check"){
+        const b=elem("button","lead-manual-link","Проверить API 2ГИС");b.type="button";b.onclick=()=>selectAndCheck(key);row.append(b);
+      }
+      const manualLinks=Array.isArray(entry?.manual_links)?entry.manual_links.slice(0,4):[];
+      if(!manualLinks.length&&meta.url)manualLinks.push({url:meta.url,label:"Открыть источник ↗"});
+      for(const [index,item] of manualLinks.entries()){
+        const a=link(item?.url,index===0?"Открыть источник ↗":clean(item?.label,80)||"Официальная информация ↗");
+        if(a)row.append(a);
+      }
+      list.append(row);
+    }
+    updateSourceUI();
+  }
+  async function refreshSourceStatus(force=false){
+    const hint=$("lead-source-status-message");if(!hint||sourceBusy)return;
+    if(!force&&sourceCheckedAt&&Date.now()-sourceCheckedAt<15000)return;
+    const init=typeof tg?.initData==="string"?tg.initData:"",url=statusEndpoint();
+    if(!init||!url){sourceConfig=null;sourceCheckedAt=0;renderSourceOverview();hint.textContent=!init?"Открой Mini App из Telegram для статуса API.":"Сервер статуса не настроен.";return;}
+    sourceBusy=true;hint.textContent="Проверяю настройки NOVA…";const c=new AbortController(),timer=setTimeout(()=>c.abort(),10000);
+    try{
+      const response=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({init_data:init}),credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"no-referrer",signal:c.signal});
+      if(!response.ok){sourceConfig=null;sourceCheckedAt=0;renderSourceOverview();hint.textContent=response.status===401?"Открой Mini App заново из Telegram.":response.status===403?"Проверка недоступна для аккаунта.":"Не удалось получить статус. Не считаем источники подключёнными.";return;}
+      const data=await response.json();if(!data?.sources||typeof data.sources!=="object"||Array.isArray(data.sources))throw new Error("invalid source status");
+      sourceConfig=data.sources;sourceCheckedAt=Date.now();renderSourceOverview(data);
+    }catch{sourceConfig=null;sourceCheckedAt=0;renderSourceOverview();hint.textContent="Не удалось обновить настройки. Источники не проверены.";}
+    finally{sourceBusy=false;clearTimeout(timer);}
+  }
+  $("lead-source-refresh")?.addEventListener("click",()=>refreshSourceStatus(true));
+  document.querySelectorAll('[data-screen-link="leads"]').forEach(el=>el.addEventListener("click",()=>refreshSourceStatus()));
+
   function updateForm(){
     const b=mode()==="business";$("lead-order-fields").hidden=b;$("lead-business-fields").hidden=!b;$("lead-query").required=!b;$("lead-niche").required=b;$("lead-city").required=b;
     for(const option of count.options){option.disabled=b&&Number(option.value)>5;option.hidden=option.disabled;}if(b&&Number(count.value)>5)count.value="5";
     $("lead-kind-note").textContent=b?"Компании из официального источника. Сайт в карточке и реальный интерес — разные вещи.":"Открытые заявки за последние 7 дней. Не включаем неподтверждённые или закрытые.";
     const companyManual=$("lead-manual-company");
-    if(companyManual){companyManual.hidden=!b;if(!b){$("lead-company-name").value="";$("lead-company-category").value="";$("lead-company-draft").replaceChildren();$("lead-company-status").textContent="";}}
+    if(companyManual){companyManual.hidden=!b;if(!b){$("lead-company-name").value="";$("lead-company-category").value="";$("lead-company-observation").value="unknown";$("lead-company-draft").replaceChildren();$("lead-company-status").textContent="";}}
     manual.hidden=!(b&&source.value==="yandex_services");if(manual.hidden){pasted.value="";$("lead-pasted-draft").replaceChildren();$("lead-draft-status").textContent="";}
+    updateSourceUI();
   }
   form.querySelectorAll('input[name="lead-kind"]').forEach(el=>el.addEventListener("change",()=>{active?.abort();seq++;active=null;search.disabled=false;state("");results.replaceChildren();clearDelivery();openSavedId="";updateForm();}));
   source.addEventListener("change",()=>{active?.abort();seq++;active=null;search.disabled=false;state("");results.replaceChildren();clearDelivery();openSavedId="";updateForm();});
@@ -221,6 +303,11 @@
     }catch(e){if(id===seq)state(e.name==="AbortError"?"Не успел получить ответ. Проверь историю: заказ мог сохраниться на сервере.":"Не удалось получить данные с сервера. Результаты не подтверждены.","error");}
     finally{clearTimeout(timer);if(id===seq){active=null;search.disabled=false;}if(kind==="orders")refreshHistory();}
   };
+  for(const field of [$("lead-company-name"),$("lead-company-category"),$("lead-company-observation")]) {
+    field?.addEventListener(field.tagName==="SELECT"?"change":"input",()=>{
+      $("lead-company-draft").replaceChildren();$("lead-company-status").textContent="";
+    });
+  }
   const manualCompanyButton=$("lead-company-make-draft");
   if(manualCompanyButton)manualCompanyButton.onclick=()=>{
     const box=$("lead-company-draft"), output=$("lead-company-status");box.replaceChildren();
@@ -228,13 +315,16 @@
     if(mode()!=="business"||name.length<2||category.length<2||privateText(name+" "+category)){
       output.textContent="Укажи название публичной организации и её нишу без личных контактов и ссылок.";return;
     }
-    const draft=`Здравствуйте! Подскажите, актуально ли для компании «${name}» (${category}) обновление сайта или онлайн-записи? Если вам это интересно, могу обсудить задачу и предложить варианты.`;
+    const observation=$("lead-company-observation").value;
+    const result=window.NOVACompanyDraft?.createCompanyDraft({name,category,observation});
+    if(!result?.ok){output.textContent=result?.error||"Не удалось подготовить локальный черновик.";return;}
     output.textContent="Локальный непроверенный черновик по указанным тобой данным. Интерес компании и согласие на обращение не подтверждены.";
-    box.append(draftBox(draft,"Черновик для ручной проверки",true));
+    box.append(draftBox(result.text,"Черновик для ручной проверки (без ИИ)",true));
   };
   $("lead-make-draft").onclick=()=>{const output=$("lead-draft-status"),box=$("lead-pasted-draft");box.replaceChildren();const text=pasted.value.trim();if(manual.hidden||text.length<12||text.length>700||privateText(text)){output.textContent="Вставь описание публичной задачи от 12 до 700 символов без личных данных, ссылок и ключей.";return;}
     const normalized=text.replace(/\s+/g," "),raw=normalized.slice(0,115),excerpt=normalized.length>115?(raw.lastIndexOf(" ")>55?raw.slice(0,raw.lastIndexOf(" "))+"…":raw+"…"):raw;
     output.textContent="Локальный черновик по твоему тексту (без ИИ). Проверь и откликнись вручную.";
     box.append(draftBox("Здравствуйте! Вижу вашу задачу: «"+excerpt+"». Подскажите, какой результат важно получить в первой версии и какие материалы уже есть?","Локальный черновик",true));};
   updateForm();
+  renderSourceOverview();
 })();

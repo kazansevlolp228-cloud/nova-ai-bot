@@ -12,6 +12,9 @@ import unicodedata
 MAX_BYTES = 5 * 1024 * 1024
 MAX_PAGES = 10
 MAX_CHARS = 12_000
+# JSON escapes a supplementary Unicode character into two six-byte surrogates.
+# Bound the worker payload without incorrectly rejecting an otherwise valid document.
+MAX_WORKER_BYTES = 12 * MAX_CHARS + 4096
 TIMEOUT = 15
 
 
@@ -50,7 +53,7 @@ def extract_pdf_text(data: bytes) -> dict:
             [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker"],
             input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=TIMEOUT, check=False, env=env,
         )
-        if completed.returncode != 0 or len(completed.stdout) > 100_000:
+        if completed.returncode != 0 or len(completed.stdout) > MAX_WORKER_BYTES:
             raise PdfInputError(_MESSAGES["limited"])
         result = json.loads(completed.stdout)
     except subprocess.TimeoutExpired:
@@ -62,11 +65,28 @@ def extract_pdf_text(data: bytes) -> dict:
     if not isinstance(result, dict):
         raise PdfInputError(_MESSAGES["invalid"])
     if "error" in result:
-        raise PdfInputError(_MESSAGES.get(result["error"], _MESSAGES["invalid"]))
+        code = result["error"]
+        raise PdfInputError(_MESSAGES.get(code, _MESSAGES["invalid"]) if isinstance(code, str) else _MESSAGES["invalid"])
     text = result.get("text")
-    if not isinstance(text, str) or not text.strip() or len(text) > MAX_CHARS:
+    total = result.get("total_pages")
+    processed = result.get("processed_pages")
+    empty = result.get("empty_pages")
+    truncated = result.get("truncated")
+    # Never allow malformed worker metadata to break a private Telegram handler
+    # or imply that more pages were actually read.
+    if (not isinstance(text, str) or not text.strip() or len(text) > MAX_CHARS
+            or type(total) is not int or type(processed) is not int or type(empty) is not int
+            or type(truncated) is not bool
+            or not 1 <= processed <= min(total, MAX_PAGES)
+            or not 0 <= empty < processed
+            or (processed < total and not truncated)):
         raise PdfInputError(_MESSAGES["invalid"])
-    return result
+    try:
+        text.encode("utf-8")
+    except UnicodeError:
+        raise PdfInputError(_MESSAGES["invalid"]) from None
+    return {"text": text, "total_pages": total, "processed_pages": processed,
+            "empty_pages": empty, "truncated": truncated}
 
 
 def _worker():
