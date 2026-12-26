@@ -104,3 +104,76 @@ class DispatcherIntentTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(button.callback_data.startswith("site:yes:") for row in sent[-1].reply_markup.inline_keyboard for button in row))
             ordinary.assert_called_once()  # No inference before confirmation.
         await client.session.close()
+
+    async def test_real_dispatcher_failure_retry_keeps_confirmed_brief(self):
+        from aiogram import Bot
+        from aiogram.client.session.base import BaseSession
+        from aiogram.types import Message, Update
+
+        sent = []
+
+        class Session(BaseSession):
+            async def close(self):
+                pass
+
+            async def stream_content(self, *a, **kw):
+                raise AssertionError("Unexpected network")
+                yield
+
+            async def make_request(self, bot, method, timeout=None):
+                name = method.__api_method__
+                if name not in {"sendMessage", "editMessageReplyMarkup", "answerCallbackQuery",
+                               "editMessageText", "sendDocument"}:
+                    raise AssertionError(f"Unexpected outbound action: {name}")
+                sent.append(method)
+                if name == "answerCallbackQuery":
+                    return True
+                return Message.model_validate({
+                    "message_id": getattr(method, "message_id", None) or 100 + len(sent),
+                    "date": 1, "chat": {"id": 71, "type": "private"},
+                    "text": getattr(method, "text", None),
+                    "reply_markup": getattr(method, "reply_markup", None),
+                }, context={"bot": bot})
+
+        client = Bot("123456:offline", session=Session())
+        author = {"id": 71, "is_bot": False, "first_name": "Тест"}
+        chat = {"id": 71, "type": "private"}
+
+        async def dispatch_update(payload):
+            await self.b.dp.feed_update(client, Update.model_validate(payload, context={"bot": client}))
+
+        async def click(data, message_id, update_id):
+            await dispatch_update({"update_id": update_id, "callback_query": {
+                "id": str(update_id), "from": author, "chat_instance": "offline",
+                "message": {"message_id": message_id, "chat": chat, "date": 1},
+                "data": data,
+            }})
+
+        with patch.object(self.b, "ALLOWED_USER_IDS", frozenset({71})), \
+                patch.object(self.b, "PENDING_SITE_GENERATIONS", {}), \
+                patch.object(self.b, "SITE_REVISE_USERS", {}), \
+                patch.object(self.b, "SITE_GENERATION_TASKS", {}), \
+                patch.object(self.b, "consume_model_request", return_value=True) as consume, \
+                patch.object(self.b, "build_attachment", side_effect=[RuntimeError("offline"), (b"archive", "ZIP")]) as build:
+            await dispatch_update({"update_id": 41, "message": {
+                "message_id": 2, "date": 1, "chat": chat, "from": author, "text": PROMPT,
+            }})
+            old_yes = sent[-1].reply_markup.inline_keyboard[0][0].callback_data
+            await click(old_yes, 101, 42)
+            error_message = sent[-1]
+            self.assertEqual(error_message.__api_method__, "editMessageText")
+            self.assertIn("не смог", error_message.text)
+            retry = error_message.reply_markup.inline_keyboard[0][0].callback_data
+            self.assertNotEqual(retry, old_yes)
+            build.assert_called_once_with(PROMPT)
+            self.assertFalse(any(m.__api_method__ == "sendDocument" for m in sent))
+            await click(old_yes, 101, 43)
+            build.assert_called_once()
+            await click(retry, error_message.message_id, 44)
+            self.assertEqual([call.args for call in build.call_args_list], [(PROMPT,), (PROMPT,)])
+            self.assertEqual(sum(m.__api_method__ == "sendDocument" for m in sent), 1)
+            await click(retry, error_message.message_id, 45)
+            self.assertEqual(consume.call_count, 2)
+            self.assertEqual(build.call_count, 2)
+            self.assertFalse(self.b.PENDING_SITE_GENERATIONS)
+        await client.session.close()

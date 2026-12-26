@@ -540,6 +540,31 @@ async def answer_long_text(message, text, reply_markup=None, limit=3900, *, disa
         )
 
 
+def _new_site_brief_keyboard(user_id, brief, *, retry=False):
+    """Offer one expiring, owner-bound confirmation; never start the model here."""
+    now = time.monotonic()
+    for token, pending in list(PENDING_SITE_GENERATIONS.items()):
+        if pending["expires_at"] <= now or pending["user_id"] == user_id:
+            PENDING_SITE_GENERATIONS.pop(token, None)
+    token = secrets.token_urlsafe(8)
+    PENDING_SITE_GENERATIONS[token] = {
+        "user_id": user_id,
+        "prompt": brief,
+        "expires_at": now + SITE_BRIEF_TTL_SECONDS,
+        "retry": retry,
+    }
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="🔄 Повторить генерацию" if retry else "✅ Да, генерируй сайт",
+            callback_data=f"site:yes:{token}",
+        )],
+        [
+            InlineKeyboardButton(text="✏️ Изменить запрос", callback_data=f"site:edit:{token}"),
+            InlineKeyboardButton(text="Отмена", callback_data=f"site:no:{token}"),
+        ],
+    ])
+
+
 def _site_generation_done(user_id, task):
     if SITE_GENERATION_TASKS.get(user_id) is task:
         SITE_GENERATION_TASKS.pop(user_id, None)
@@ -562,13 +587,28 @@ async def _build_confirmed_site(callback, prompt):
                 data, caption = await asyncio.to_thread(build_attachment, prompt)
             except Exception as error:
                 print(f"NOVA SITE GENERATION ERROR: {type(error).__name__}", flush=True)
+                keyboard = _new_site_brief_keyboard(callback.from_user.id, prompt, retry=True)
                 await status.edit_text(
-                    "ИИ не смог создать сайт. ZIP из шаблона не отправляю. Проверь доступность модели и попробуй снова."
+                    "ИИ не смог создать сайт. ZIP из шаблона не отправляю. "
+                    "Полное описание доступно ещё 10 минут. Можно изменить его или повторить "
+                    "генерацию после восстановления модели. Повтор — новый запрос к модели, "
+                    "возможен расход квоты. Автоматического повтора не будет.",
+                    reply_markup=keyboard,
                 )
                 return
     finally:
         reset_usage_owner(usage_token)
-    await callback.message.answer_document(BufferedInputFile(data, filename="nova-site.zip"), caption=caption)
+    try:
+        await callback.message.answer_document(BufferedInputFile(data, filename="nova-site.zip"), caption=caption)
+    except Exception as error:
+        # Telegram may already have accepted the archive. Do not retry delivery
+        # or offer a fresh model call when the generation itself succeeded.
+        print(f"NOVA SITE DELIVERY ERROR: {type(error).__name__}", flush=True)
+        await status.edit_text(
+            "Сайт создан, но не удалось подтвердить отправку ZIP. Проверь этот чат. "
+            "Повторной генерации и повторной отправки автоматически не будет."
+        )
+        return
     await status.edit_text("Готово: сайт создан по согласованному запросу и отправлен ZIP-архивом.")
 
 
@@ -585,6 +625,18 @@ async def answer_with_nova(message, prompt, user_id, *, from_app=False):
                 "Сайт уже создаётся. Остановить начатый запрос к модели не могу; "
                 "дождись результата, прежде чем запускать новый."
             )
+            return
+    if not revision and is_private_chat(message) and prompt.strip().casefold() in {"/cancel", "отмена", "/отмена"}:
+        # Cancel a pending confirmation locally instead of treating /cancel
+        # as an ordinary (potentially billable) model request.
+        pending_tokens = [
+            token for token, pending in PENDING_SITE_GENERATIONS.items()
+            if pending["user_id"] == user_id
+        ]
+        if pending_tokens:
+            for token in pending_tokens:
+                PENDING_SITE_GENERATIONS.pop(token, None)
+            await message.answer("Согласование сайта отменено. Новый запрос к модели не запускался.")
             return
     if revision:
         update = prompt.strip()
@@ -608,23 +660,7 @@ async def answer_with_nova(message, prompt, user_id, *, from_app=False):
                                  + (" Чтобы заменить прежний текст, начни с «заново:»." if revision else ""))
             return
         SITE_REVISE_USERS.pop(user_id, None)
-        # One actionable brief per user; a stale button must not build the old one.
-        for token, pending in list(PENDING_SITE_GENERATIONS.items()):
-            if pending["expires_at"] <= now or pending["user_id"] == user_id:
-                PENDING_SITE_GENERATIONS.pop(token, None)
-        token = secrets.token_urlsafe(8)
-        PENDING_SITE_GENERATIONS[token] = {
-            "user_id": user_id,
-            "prompt": brief,
-            "expires_at": now + SITE_BRIEF_TTL_SECONDS,
-        }
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Да, генерируй сайт", callback_data=f"site:yes:{token}")],
-            [
-                InlineKeyboardButton(text="✏️ Изменить запрос", callback_data=f"site:edit:{token}"),
-                InlineKeyboardButton(text="Отмена", callback_data=f"site:no:{token}"),
-            ],
-        ])
+        keyboard = _new_site_brief_keyboard(user_id, brief)
         await message.answer(
             f"Вот описание, по которому NOVA соберёт сайт:\n\n{brief}\n\n"
             "Оставить так или изменить? До подтверждения модель не запускается. "
@@ -935,11 +971,18 @@ async def menu_handler(callback: CallbackQuery):
         if user_id in SITE_GENERATION_TASKS:
             await callback.answer("Сайт уже создаётся. Дождись результата.", show_alert=True)
             return
+        # A denied rate-limit check must leave the still-valid brief available.
+        if parts[1] == "yes" and not consume_model_request(user_id):
+            await callback.answer("Слишком много запросов. Подожди минуту и нажми ту же кнопку.", show_alert=True)
+            return
         PENDING_SITE_GENERATIONS.pop(parts[2], None)
         if parts[1] == "no":
             await callback.message.edit_reply_markup(reply_markup=None)
             await callback.answer("Отменено.")
-            await callback.message.answer("Остановлено. Генерация сайта не запускалась.")
+            await callback.message.answer(
+                "Остановлено. Повторная генерация не запускалась." if pending.get("retry")
+                else "Остановлено. Генерация сайта не запускалась."
+            )
             return
         if parts[1] == "edit":
             SITE_REVISE_USERS[user_id] = {
@@ -948,11 +991,6 @@ async def menu_handler(callback: CallbackQuery):
             await callback.message.edit_reply_markup(reply_markup=None)
             await callback.answer("Жду обновлённый запрос.")
             await callback.message.answer("Что изменить в описании? Напиши только правку. Чтобы полностью заменить описание, начни с «заново:». Отмена: /cancel.")
-            return
-        if not consume_model_request(user_id):
-            await callback.message.edit_reply_markup(reply_markup=None)
-            await callback.answer("Слишком много запросов. Подожди минуту.", show_alert=True)
-            await callback.message.answer("Лимит запросов исчерпан; описание осталось в чате. Отправь запрос заново через минуту.")
             return
         # Reserve synchronously before any await. The user's confirmed task is
         # independent of incoming callback-handler lifetime and cannot overlap
