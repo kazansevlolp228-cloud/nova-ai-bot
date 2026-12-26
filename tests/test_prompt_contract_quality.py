@@ -34,6 +34,24 @@ class ContractQuality(TestCase):
         self.assertEqual(extract_contract("Сайт. Язык: русский.\n\nПравка к описанию: язык: английский.").lang, "en")
         self.assertEqual(extract_contract("Фон #fff.\n\nПравка к описанию: вместо #fff цвет #000.").colors, ())
 
+    def test_unrelated_revisions_preserve_confirmed_constraints(self):
+        base = "Сайт на английском. Фон #fff, акцентный цвет #FF6811."
+        contract = extract_contract(base + "\n\nПравка к описанию: добавь калькулятор, телефон и поменяй текст кнопки.")
+        self.assertEqual(contract.lang, "en")
+        self.assertEqual(set(contract.colors), {"#ffffff", "#ff6811"})
+        color_only = extract_contract(base + "\n\nПравка к описанию: цвет #123456.")
+        self.assertEqual(color_only.lang, "en")
+        self.assertEqual(color_only.colors, ("#123456",))
+        language_only = extract_contract(base + "\n\nПравка к описанию: язык: русский.")
+        self.assertEqual(language_only.lang, "ru")
+        self.assertEqual(language_only.colors, contract.colors)
+        ambiguous = extract_contract(base + "\n\nПравка к описанию: сделай на двух языках, русский и английский.")
+        self.assertEqual(ambiguous.lang, "")
+        self.assertEqual(ambiguous.colors, contract.colors)
+        replaced = extract_contract(base + "\n\nПравка к описанию: фон теперь чёрный.")
+        self.assertEqual(replaced.lang, "en")
+        self.assertEqual(replaced.colors, ())
+
     def test_requested_colors_visible_as_styling_not_selector_or_comment(self):
         self.generate("Фон #fff, текст #111111.", html(), sample_css(("rgb(255,255,255)", "#111")))
         css = "body{color:#111; background:red} #fff{display:block} /* #fff */ /* NOVA_END */"

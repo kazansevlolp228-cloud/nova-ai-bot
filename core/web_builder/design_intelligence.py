@@ -43,14 +43,12 @@ class DesignContract:
     colors: tuple[str, ...] = ()
 
 
-def extract_contract(prompt: str) -> DesignContract:
-    """Conservative language and palette constraints.
+_LANG_CHANGE = re.compile(r"язык|билингв|двуязыч|multi[- ]?language|bilingual|(?:на|и)\s+двух языках|перевед\w*|перевод|locali[sz]", re.I)
+_COLOR_CHANGE = re.compile(r"(?<!\w)(?:палитр\w*|цвет\w*|фон\w*|акцент\w*|контраст\w*|оттен\w*|background|color|colour|palette)(?!\w)", re.I)
 
-    Later revisions supersede earlier choices. Negative clauses or replacement
-    instructions do not impose every mentioned color as mandatory; their
-    original text still reaches every generation stage.
-    """
-    latest = _REVISION.split(prompt)[-1]
+
+def _contract_segment(latest: str) -> DesignContract:
+    """Extract explicit constraints from a single brief or revision."""
     languages = set()
     for match in _LANG_CUES.finditer(latest):
         phrase = match[1]
@@ -72,6 +70,25 @@ def extract_contract(prompt: str) -> DesignContract:
             for m in _HEX.finditer(clause)
         ))[:8]
     return DesignContract(next(iter(languages), ""), colors)
+
+
+def extract_contract(prompt: str) -> DesignContract:
+    """Preserve unchanged explicit language/palette requests across revisions.
+
+    A later revision only supersedes the part it actually addresses. If a
+    revision explicitly changes a language or palette but is ambiguous, drop
+    the old machine-check for that aspect rather than failing a valid edit.
+    The complete original brief is still sent to every generation stage.
+    """
+    first, *revisions = _REVISION.split(prompt)
+    contract = _contract_segment(first)
+    for revision in revisions:
+        new = _contract_segment(revision)
+        language_changed = bool(new.lang or _LANG_CUES.search(revision) or _LANG_CHANGE.search(revision))
+        palette_changed = bool(new.colors or _HEX.search(revision) or _COLOR_CHANGE.search(revision))
+        contract = DesignContract(new.lang if language_changed else contract.lang,
+                                  new.colors if palette_changed else contract.colors)
+    return contract
 
 
 class NovaDesignIntelligence:
