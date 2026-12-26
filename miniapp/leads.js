@@ -261,34 +261,53 @@
   function scheduleHistoryPoll(){
     if(historyTimer!==null)clearTimeout(historyTimer);
     historyTimer=null;
-    if(Date.now()<historyPollUntil)historyTimer=setTimeout(()=>{historyTimer=null;refreshHistory();},3000);
+    if(Date.now()<historyPollUntil)historyTimer=setTimeout(()=>{
+      historyTimer=null;
+      if(Date.now()<historyPollUntil)refreshHistory();
+      else if(historyPollUntil){const hint=$("lead-history-status");if(hint)hint.textContent="Автообновление завершено. Нажми «Обновить», чтобы проверить историю снова.";}
+    },3000);
+  }
+  function clearHistoryAccess(){
+    historyPollUntil=0;scheduleHistoryPoll();
+    syncExport([]);$("lead-history-list")?.replaceChildren();
+    if(openSavedId){openSavedId="";results.replaceChildren();clearDelivery();state("Доступ к сохранённым результатам не подтверждён.","error");}
   }
   async function refreshHistory(){
     const hint=$("lead-history-status");if(!hint||historyBusy)return;
     const init=typeof tg?.initData==="string"?tg.initData:"",url=historyEndpoint();
-    if(!init){syncExport([]);$("lead-history-list")?.replaceChildren();hint.textContent="Войди через кнопку поиска NOVA в Telegram, чтобы восстановить историю.";return;}
-    if(!url){syncExport([]);$("lead-history-list")?.replaceChildren();hint.textContent="Сервер истории пока не настроен.";return;}
+    if(!init){clearHistoryAccess();hint.textContent="Войди через кнопку поиска NOVA в Telegram, чтобы восстановить историю.";return;}
+    if(!url){clearHistoryAccess();hint.textContent="Сервер истории пока не настроен.";return;}
     historyBusy=true;const c=new AbortController(),timer=setTimeout(()=>c.abort(),15000);
     try{
       const response=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({init_data:init}),credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"no-referrer",signal:c.signal});
       if(!response.ok){
-        if(response.status===401||response.status===403){syncExport([]);$("lead-history-list")?.replaceChildren();}
-        hint.textContent=response.status===401?"Открой Mini App заново из Telegram.":response.status===403?"История недоступна для этого аккаунта.":"Не удалось обновить историю. Попробуй позже.";return;
+        if(response.status===401||response.status===403)clearHistoryAccess();
+        else if(response.status<500)historyPollUntil=0; // Do not retry a rejected or rate-limited request.
+        hint.textContent=response.status===401?"Открой Mini App заново из Telegram.":response.status===403?"История недоступна для этого аккаунта.":response.status===429?"Достигнут лимит обновлений истории. Попробуй позже.":(Date.now()<historyPollUntil?"Не удалось обновить историю. Повторная проверка в процессе.":"Не удалось обновить историю. Попробуй позже.");return;
       }
       const data=await response.json();if(!data||!Array.isArray(data.history))throw new Error("invalid history");
       const running=showHistory(data);
       if(running&&!historyPollUntil)historyPollUntil=Date.now()+120000;
       if(!running&&!active)historyPollUntil=0;
       // A completed result is reopened only on explicit click, never re-run.
-      if(running||active) scheduleHistoryPoll();
-    }catch{hint.textContent="Не удалось загрузить историю. Проверь подключение и нажми «Обновить».";}
-    finally{historyBusy=false;clearTimeout(timer);}
+    }catch{hint.textContent=Date.now()<historyPollUntil?"Связь с историей прервана. Повторная проверка в процессе.":"Не удалось загрузить историю. Проверь подключение и нажми «Обновить».";}
+    finally{
+      historyBusy=false;clearTimeout(timer);
+      // A transient connection failure must not stop an already-bounded progress
+      // poll. No new search is started; denial/finished results stop the timer.
+      scheduleHistoryPoll();
+    }
   }
   function noteSearchStarted(){
     historyPollUntil=Date.now()+120000;scheduleHistoryPoll();
   }
-  $("lead-history-refresh")?.addEventListener("click",()=>{historyPollUntil=0;refreshHistory();});
-  document.querySelectorAll('[data-screen-link="leads"]').forEach(el=>el.addEventListener("click",()=>{historyPollUntil=0;refreshHistory();}));
+  function manualHistoryRefresh(){
+    // Do not discard an active poll budget if the current request is in flight.
+    if(!historyBusy&&Date.now()>=historyPollUntil)historyPollUntil=0;
+    refreshHistory();
+  }
+  $("lead-history-refresh")?.addEventListener("click",manualHistoryRefresh);
+  document.querySelectorAll('[data-screen-link="leads"]').forEach(el=>el.addEventListener("click",manualHistoryRefresh));
   document.addEventListener?.("visibilitychange",()=>{if(document.visibilityState==="visible"&&$("screen-leads")?.classList.contains("active"))refreshHistory();});
 
   const SOURCE_META={

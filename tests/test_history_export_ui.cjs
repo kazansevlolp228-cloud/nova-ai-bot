@@ -34,7 +34,7 @@ const history={
     {search_id:"private-search-id-C",created_at:"2026-12-25T17:00:00",status:"done",delivery_state:"sent",result:{summary:"Без часового пояса",cards:[{...result.cards[0],url:"https://freelance.ru/task/view/125"}]}},
   ]
 };
-function setup({auth=true,deny=false,download=true,clipboard=true}={}){
+function setup({auth=true,deny=false,download=true,clipboard=true,historyResponses=[]}={}){
   const nodes={},$=id=>nodes[id]??(nodes[id]=new Element());
   const orders=new Element("input"),business=new Element("input");orders.value="orders";business.value="business";business.checked=true;
   $("lead-form").querySelector=q=>q.includes('value="orders"')?orders:(orders.checked?orders:business);
@@ -42,19 +42,23 @@ function setup({auth=true,deny=false,download=true,clipboard=true}={}){
   $("lead-source").value="osm";$("lead-website").value="all";$("lead-query").value="сайты";
   $("lead-history-export").disabled=true;$("lead-history-copy").disabled=true;
   const nav=new Element("button"),calls=[],blobs=[],copied=[]; const body=new Element("body");
+  const timers=new Map();let timerId=0,now=Date.now();
+  const FakeDate=class extends Date{static now(){return now;}};
+  const runPoll=async()=>{const entry=[...timers].find(([,v])=>v.delay===3000);assert(entry,"history poll must remain scheduled");const [id,{fn}]=entry;timers.delete(id);await fn();await tick();};
   const FakeURL=class extends URL {
     static createObjectURL(blob){if(!download)throw Error("unsupported");blobs.push(blob);return "blob:test-only";}
     static revokeObjectURL(){}
   };
   const ctx={window:{Telegram:{WebApp:{initData:auth?"SIGNED_TEST_ONLY":""}}},document:{getElementById:$,createElement:n=>new Element(n),body,
     querySelector:()=>({content:"/api/leads"}),querySelectorAll:()=>[nav],addEventListener:()=>{},visibilityState:"visible"},
-    navigator:clipboard?{clipboard:{writeText:async text=>copied.push(text)}}:{},location:{origin:"https://bot-1796828105-5685-finux2.bothost.tech"},URL:FakeURL,AbortController,JSON,Date,Intl,Number,Blob,
-    setTimeout:()=>123,clearTimeout:()=>{},fetch:async(url,params)=> {
+    navigator:clipboard?{clipboard:{writeText:async text=>copied.push(text)}}:{},location:{origin:"https://bot-1796828105-5685-finux2.bothost.tech"},URL:FakeURL,AbortController,JSON,Date:FakeDate,Intl,Number,Blob,
+    setTimeout:(fn,delay)=>{const id=++timerId;timers.set(id,{fn,delay});return id;},clearTimeout:id=>timers.delete(id),fetch:async(url,params)=> {
       calls.push({url,params:JSON.parse(params.body)});
-      return url.endsWith("/history")?{ok:!deny,status:deny?403:200,json:async()=>history}:{ok:true,status:200,json:async()=>({sources:{}})};
+      if(url.endsWith("/history")){const next=historyResponses.shift();if(next instanceof Error)throw next;const status=next?.status??(deny?403:200);return {ok:status===200,status,json:async()=>next?.data??history};}
+      return {ok:true,status:200,json:async()=>({sources:{}})};
     }};
   vm.runInNewContext(script,ctx);
-  return {$,nav,calls,blobs,body,copied};
+  return {$,nav,calls,blobs,body,copied,timers,runPoll,advance:ms=>{now+=ms;}};
 }
 const tick=()=>new Promise(r=>setImmediate(r));
 const tree=e=>[e,...e.children.flatMap(tree)];
@@ -101,5 +105,39 @@ const tree=e=>[e,...e.children.flatMap(tree)];
   const d=setup({deny:true});for(const f of d.nav.handlers.click)await f();await tick();
   assert.equal(d.$("lead-history-export").disabled,true);assert.equal(d.$("lead-history-copy").disabled,true);
   assert.equal(d.$("lead-history-list").children.length,0);
-  console.log("PASS history TXT and clipboard: authenticated saved orders only, UTC export, local zone label, full draft, redact contacts, no fetch, manual fallback, unsigned/forbidden blocked");
+  // A transient failure during bounded progress polling must not strand the
+  // current history or stop checking for the completed server-side result.
+  const recovered={history:[{...history.history[0],result:{...result,summary:"Результат сохранён после сбоя"}}]};
+  for(const transient of [{status:503},new Error("offline")]){
+    const e=setup({historyResponses:[{data:history},transient,{data:recovered}]});
+    for(const f of e.nav.handlers.click)await f();await tick();
+    assert.equal(e.$("lead-history-copy").disabled,false);
+    await e.runPoll();
+    assert(e.$("lead-history-status").textContent.includes("Повторная проверка"));
+    assert.equal(e.$("lead-history-copy").disabled,false,"preserve displayed authenticated history on transient failure");
+    await e.runPoll();
+    assert(tree(e.$("lead-history-list")).some(el=>el.textContent.includes("Результат сохранён после сбоя")));
+    assert(![...e.timers.values()].some(t=>t.delay===3000),"stop polling once server has finished");
+    assert.equal(e.calls.filter(c=>c.url.endsWith("/history")).length,3);
+  }
+  const expired=setup({historyResponses:[{data:history},{status:503}]});
+  for(const f of expired.nav.handlers.click)await f();await tick();
+  expired.advance(120000);await expired.runPoll();
+  assert(![...expired.timers.values()].some(t=>t.delay===3000),"stop retries when bounded poll budget expires");
+  assert(!expired.$("lead-history-status").textContent.includes("Повторная проверка"));
+  assert.equal(expired.calls.filter(c=>c.url.endsWith("/history")).length,1,"expired callback must not perform an extra fetch");
+  const limited=setup({historyResponses:[{data:history},{status:429}]});
+  for(const f of limited.nav.handlers.click)await f();await tick();await limited.runPoll();
+  assert(![...limited.timers.values()].some(t=>t.delay===3000),"do not automatically retry rate-limited history");
+  assert(limited.$("lead-history-status").textContent.includes("лимит"));
+  assert.equal(limited.$("lead-history-copy").disabled,false);
+  const revoked=setup({historyResponses:[{data:history},{status:403}]});
+  for(const f of revoked.nav.handlers.click)await f();await tick();
+  tree(revoked.$("lead-history-list")).find(el=>el.textContent==="Открыть сохранённые результаты →").onclick();
+  assert(revoked.$("lead-results").children.length>0);await revoked.runPoll();
+  assert.equal(revoked.$("lead-history-list").children.length,0);
+  assert.equal(revoked.$("lead-results").children.length,0,"clear an opened history result on authorization denial");
+  assert.equal(revoked.$("lead-history-copy").disabled,true);
+  assert(![...revoked.timers.values()].some(t=>t.delay===3000),"do not retry on authorization denial");
+  console.log("PASS history TXT and clipboard: authenticated saved orders only, UTC export, local zone label, full draft, redact contacts, no fetch, manual fallback, unsigned/forbidden blocked, transient polling recovery, expiry and auth-denial clearing");
 })().catch(err=>{console.error(err);process.exit(1)});
