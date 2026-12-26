@@ -1,0 +1,58 @@
+"use strict";
+const {test}=require("node:test");
+const assert=require("node:assert/strict");
+const fs=require("node:fs"),vm=require("node:vm"),path=require("node:path");
+const {createCompanyDraft}=require("../miniapp/company-draft.js");
+const source=fs.readFileSync(path.join(__dirname,"../miniapp/leads.js"),"utf8");
+const fixtureRecord={id:"f33af7c0-b1a0-4d64-9e45-6e91b12aa120",name:"Вектор",category:"шиномонтаж",observation:"unknown",draft:"Здравствуйте! Обсудим удобную запись?",created_at:"2026-12-26T04:30:00Z",delivery_state:"not_sent"};
+class El{
+  constructor(tagName="DIV"){this.tagName=tagName;this.textContent="";this.value="";this.children=[];this.handlers={};this.hidden=false;this.checked=false;this.options=[];this.dataset={};this.style={};this.classList={contains:()=>true};}
+  append(...x){this.children.push(...x)} replaceChildren(){this.children=[]}
+  addEventListener(n,f){(this.handlers[n]??=[]).push(f)} setAttribute(){} focus(){} select(){}
+  after(x){this.afterNode=x;}
+}
+function setup({init="signed-fixture",responses=[]}={}){
+  const nodes={},$=id=>nodes[id]??(nodes[id]=new El()),calls=[];
+  $("lead-form").querySelector=()=>({value:"business"});$("lead-form").querySelectorAll=()=>[];$("lead-count").value="5";
+  $("lead-source").value="osm";$("lead-company-observation").value="unknown";
+  let ids=0;
+  const tg={initData:init},win={Telegram:{WebApp:tg},NOVACompanyDraft:{createCompanyDraft}};
+  const ctx={window:win,document:{getElementById:$,createElement:n=>new El(n.toUpperCase()),querySelector:()=>({content:"/api/leads"}),querySelectorAll:()=>[],addEventListener(){}},
+    navigator:{},location:{origin:"https://bot-1796828105-5685-finux2.bothost.tech"},URL,AbortController,JSON,Date,Intl,Number,Blob,
+    crypto:{randomUUID:()=>{ids++;return fixtureRecord.id;}},setTimeout:()=>0,clearTimeout(){},fetch:async(url,params)=>{
+      calls.push({url,params:JSON.parse(params.body)});
+      const next=responses.shift();if(next instanceof Error)throw next;
+      if(typeof next==="function")return next();
+      const status=next?.status??200;return {status,ok:status===200,json:async()=>next?.data};
+    }};
+  vm.runInNewContext(source,ctx);
+  const generate=()=>{$("lead-company-name").value="Вектор";$("lead-company-category").value="шиномонтаж";$("lead-company-make-draft").onclick();const editor=$("lead-company-draft").children[0].children.find(e=>e.tagName==="TEXTAREA");editor.value=fixtureRecord.draft;editor.handlers.input[0]();$("lead-company-consent").checked=true;$("lead-company-consent").handlers.change[0]();};
+  const getSend=()=>$("lead-companies-list").children[0].children.find(e=>e.textContent==="Отправить себе в чат");
+  return {$,calls,tg,generate,getSend,refresh:()=>$("lead-companies-refresh").handlers.click[0](),save:()=>$("lead-company-save").onclick(),countIds:()=>ids};
+}
+test("manual save explicit; duplicate click suppressed; same request on failure; list restores on new Mini App",async()=>{
+  let resolve;
+  const a=setup({responses:[()=>new Promise(r=>resolve=r),{data:{company:fixtureRecord}},{data:{company:fixtureRecord}}]});
+  a.generate();assert.equal(a.calls.length,0);
+  assert.equal(a.$("lead-company-save").disabled,false);
+  const pending=a.save();a.save();assert.equal(a.calls.length,1);
+  resolve({status:503,ok:false});await pending;
+  await a.save();assert.equal(a.calls[0].params.request_id,a.calls[1].params.request_id);assert.equal(a.countIds(),1);
+  assert.equal(a.calls[1].params.action,"save");assert.equal(a.calls[1].params.draft,fixtureRecord.draft);
+  assert.equal(a.calls[1].url,"https://bot-1796828105-5685-finux2.bothost.tech/api/leads/companies");
+  assert.equal(a.getSend().disabled,false);assert.equal(a.calls.length,2);
+  await a.save();assert.equal(a.calls[2].params.request_id,a.calls[1].params.request_id);
+  const b=setup({responses:[{data:{companies:[fixtureRecord],note:""}}]});await b.refresh();
+  assert.equal(b.$("lead-companies-list").children.length,1);assert.equal(b.calls[0].params.action,"list");assert.equal(b.getSend().disabled,false);
+});
+test("explicit private delivery only; uncertain send never repeats in same session; authorization denial clears saved data",async()=>{
+  const a=setup({responses:[{data:{companies:[fixtureRecord]}},Error("network"),{data:{companies:[fixtureRecord]}},{status:403}]});
+  await a.refresh();const send=a.getSend();await send.onclick();assert.equal(a.calls[1].params.action,"deliver");assert.equal(a.calls[1].params.id,fixtureRecord.id);assert.equal(a.getSend().disabled,true);
+  await a.refresh();assert.equal(a.getSend().disabled,true);await a.getSend().onclick();assert.equal(a.calls.length,3);
+  await a.refresh();assert.equal(a.$("lead-companies-list").children.length,0);
+});
+test("unsigned, edited contact and stale session rejected; no automatic sending",async()=>{
+  const a=setup({init:""});a.generate();await a.save();assert.equal(a.calls.length,0);
+  const b=setup();b.generate();const editor=b.$("lead-company-draft").children[0].children.find(e=>e.tagName==="TEXTAREA");editor.value="https://example.com";editor.handlers.input[0]();assert.equal(b.$("lead-company-save").disabled,true);await b.save();assert.equal(b.calls.length,0);
+  let resolve;const c=setup({responses:[()=>new Promise(r=>resolve=r)]});const pending=c.refresh();c.tg.initData="different-fixture";resolve({status:200,ok:true,json:async()=>({companies:[fixtureRecord]})});await pending;assert.equal(c.$("lead-companies-list").children.length,0);
+});

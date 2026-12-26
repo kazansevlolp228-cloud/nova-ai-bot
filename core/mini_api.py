@@ -7,6 +7,7 @@ messages, recipient contacts, arbitrary URLs, or key exposure.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import hashlib
 import hmac
 import json
@@ -260,13 +261,14 @@ def _mount_public_miniapp(app):
         app.router.add_get("/miniapp/" + filename, serve_entry(filename))
 
 
-def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=None, deliver=None):
+def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=None, deliver=None, companies=None, deliver_company=None):
     """Build the dedicated API; search is async (user_id, kind, payload)."""
     if not isinstance(token, str) or not token or not allowed_user_ids:
         raise ValueError("Mini App API requires configured Telegram access")
     origin = _app_origin(mini_app_url)
     allowlist = frozenset(allowed_user_ids)
     jobs = set()
+    company_calls = {}
 
     def json_reply(data, *, status=200):
         return web.json_response(data, status=status, headers={
@@ -278,7 +280,7 @@ def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=No
 
     @web.middleware
     async def origin_guard(request, handler):
-        if request.path not in ("/api/leads", "/api/leads/history", "/api/leads/status"):
+        if request.path not in ("/api/leads", "/api/leads/history", "/api/leads/status", "/api/leads/companies"):
             # The bundled HTML/assets contain no authenticated data. The
             # strict CORS gate only protects the signed API.
             return await handler(request)
@@ -446,6 +448,79 @@ def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=No
         except Exception as err:
             return reply_error(err)
 
+    async def run_company_delivery(user_id, company):
+        sent = False
+        try:
+            await asyncio.wait_for(deliver_company(user_id, company), timeout=45)
+            sent = True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass  # Telegram may already have accepted the message; never replay.
+        finally:
+            companies.delivery_finished(user_id, company["id"], sent=sent)
+        return companies.get(user_id, company["id"])
+
+    async def company_notebook(request):
+        try:
+            user_id, payload = await read_authenticated(request)
+            if companies is None:
+                raise MiniApiError(503, "notebook_unavailable", "Список компаний пока недоступен.")
+            now = time.monotonic()
+            calls = company_calls.setdefault(user_id, deque())
+            while calls and calls[0] <= now - 60:
+                calls.popleft()
+            if len(calls) >= 90:
+                raise MiniApiError(429, "notebook_busy", "Слишком много запросов. Попробуй позже.")
+            calls.append(now)
+            action = payload.get("action")
+            if action == "list" and set(payload) == {"init_data", "action"}:
+                return json_reply({"companies": companies.list(user_id),
+                                   "note": "Сохранены только твои ручные записи, до 10 компаний за 30 дней. "
+                                           "Справочные карточки не сохраняются. Сведения не проверены."})
+            if action == "save" and set(payload) == {"init_data", "action", "request_id", "name",
+                                                     "category", "observation", "draft"}:
+                if payload["request_id"] is None:
+                    raise MiniApiError(400, "invalid_request_id", "Нужен идентификатор сохранения.")
+                identifier = job_id(payload["request_id"])
+                try:
+                    state, row = companies.save(user_id, identifier, payload,
+                                                delivery_possible=deliver_company is not None)
+                except ValueError:
+                    raise MiniApiError(400, "invalid_company", "Укажи название, нишу и черновик без контактов, ссылок и секретов.") from None
+                if state == "mismatch":
+                    raise MiniApiError(409, "request_conflict", "Этот идентификатор относится к другой записи.")
+                if state == "limit":
+                    raise MiniApiError(429, "notebook_limit", "Достигнут лимит 10 компаний за 30 дней.")
+                return json_reply({"company": row})
+            if action == "deliver" and set(payload) == {"init_data", "action", "id"}:
+                if payload["id"] is None:
+                    raise MiniApiError(400, "invalid_request_id", "Неверный идентификатор записи.")
+                identifier = job_id(payload["id"])
+                row = companies.get(user_id, identifier)
+                if row is None:
+                    raise MiniApiError(404, "company_missing", "Запись недоступна.")
+                if deliver_company is None or row["delivery_state"] != "not_sent":
+                    return json_reply({"company": row})
+                if len(jobs) >= 4:
+                    raise MiniApiError(429, "busy", "Сейчас выполняются другие запросы.")
+                if companies.claim_delivery(user_id, identifier):
+                    task = asyncio.create_task(run_company_delivery(user_id, row))
+                    jobs.add(task)
+                    task.add_done_callback(observe)
+                    try:
+                        row = await asyncio.wait_for(asyncio.shield(task), timeout=45)
+                    except asyncio.TimeoutError:
+                        row = companies.get(user_id, identifier)
+                else:
+                    row = companies.get(user_id, identifier)
+                return json_reply({"company": row})
+            raise MiniApiError(400, "invalid_body", "Неверные поля записи компании.")
+        except (web.HTTPRequestEntityTooLarge, MiniApiError) as err:
+            return reply_error(err)
+        except Exception as err:
+            return reply_error(err)
+
     async def list_source_status(request):
         try:
             # Uses the exact same auth boundary; no external API or history
@@ -474,6 +549,8 @@ def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=No
     app.router.add_options("/api/leads/history", options)
     app.router.add_post("/api/leads/status", list_source_status)
     app.router.add_options("/api/leads/status", options)
+    app.router.add_post("/api/leads/companies", company_notebook)
+    app.router.add_options("/api/leads/companies", options)
     app.on_cleanup.append(stop_jobs)
     app.router.add_get("/healthz", health)
     _mount_public_miniapp(app)

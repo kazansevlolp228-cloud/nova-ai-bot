@@ -13,10 +13,10 @@
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css?v=6">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="leads.css?v=4">
+  <link rel="stylesheet" href="leads.css?v=5">
   <script src="app.js?v=6" defer></script>
   <script src="company-draft.js?v=1" defer></script>
-  <script src="leads.js?v=9" defer></script>
+  <script src="leads.js?v=10" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -135,7 +135,7 @@
         </section>
         <section id="lead-manual-company" class="lead-form" hidden>
           <h2>Черновик для одной компании</h2>
-          <p class="lead-note">Если выбрал организацию сам, укажи её публичное название и нишу. Не вставляй личные контакты. Сведения не проверяются и не отправляются на сервер. Чтобы сохранить ручной черновик, скопируй или скачай его вручную.</p>
+          <p class="lead-note">Если выбрал организацию сам, укажи её публичное название и нишу. Не вставляй личные контакты. Сведения не проверяются. Черновик создаётся локально; сохраняется в твоём аккаунте NOVA только по отдельной кнопке. Не копируй карточки справочников, личные данные, ссылки или ключи.</p>
           <label for="lead-company-name">Публичное название компании<input id="lead-company-name" maxlength="100" placeholder="Например, мастерская «Вектор»"></label>
           <label for="lead-company-category">Ниша компании<input id="lead-company-category" maxlength="80" placeholder="Например, шиномонтаж"></label>
           <label for="lead-company-observation">Твоя проверка сайта
@@ -149,6 +149,14 @@
           <button type="button" class="lead-manual-link" id="lead-company-make-draft">Подготовить черновик для проверки</button>
           <p id="lead-company-status" class="lead-note" role="status" aria-live="polite"></p>
           <div id="lead-company-draft"></div>
+          <label class="lead-company-consent"><input type="checkbox" id="lead-company-consent"> Я самостоятельно указал название публичной организации, нишу и свою проверку; в тексте нет контактов, ссылок, ключей и данных справочников.</label>
+          <button type="button" class="lead-manual-link" id="lead-company-save" disabled>Сохранить в NOVA</button>
+        </section>
+        <section id="lead-saved-companies" class="lead-history" aria-labelledby="lead-saved-companies-title">
+          <div class="lead-history-head"><h2 id="lead-saved-companies-title">Мои компании</h2><button id="lead-companies-refresh" class="text-link" type="button">Обновить ↻</button></div>
+          <p class="lead-note">Ручные заметки и черновики: до 10 записей за 30 дней. Данные не отправляются компаниям. Отправка себе в NOVA — отдельное действие.</p>
+          <p id="lead-companies-status" class="lead-note" role="status" aria-live="polite"></p>
+          <div id="lead-companies-list" class="lead-history-list"></div>
         </section>
         <section id="lead-manual-draft" class="lead-form" hidden>
           <h2>Открытая заявка Яндекс Исполнителей</h2>

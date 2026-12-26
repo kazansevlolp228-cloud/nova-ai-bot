@@ -89,3 +89,10 @@
 #lead-history-export-fallback textarea{width:100%;min-height:110px;box-sizing:border-box;font:inherit;font-size:13px;border:1px solid #e8dfd3;border-radius:10px;padding:10px;overflow-wrap:anywhere}
 
 .lead-history-export-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:8px}
+.lead-company-consent{display:flex!important;align-items:flex-start;gap:8px;line-height:1.55;font-size:12px!important;font-weight:500!important}
+.lead-company-consent input{flex:0 0 auto;width:18px!important;min-height:18px!important;height:18px!important;margin:2px 0 0!important;accent-color:#6748d5}
+#lead-company-save:disabled,#lead-saved-companies button:disabled{opacity:.55;cursor:default}
+#lead-company-draft .lead-draft{display:grid;gap:8px}
+#lead-saved-companies .lead-draft p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+#lead-saved-companies textarea{width:100%;min-height:110px;box-sizing:border-box;font:inherit;font-size:13px;padding:8px}
+#lead-saved-companies button:focus-visible,#lead-company-save:focus-visible{outline:2px solid #6748d5;outline-offset:3px}

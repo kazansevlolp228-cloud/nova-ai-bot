@@ -39,6 +39,7 @@ from tools.lead_cards import order_card_text, business_card_text, copy_text_from
 from tools.business_sources import find_business_candidates
 from core.mini_api import MiniApiError, create_mini_api
 from core.lead_history import LeadHistory
+from core.company_notebook import CompanyNotebook
 from tools.pdf_extract import BoundedPdfBuffer, MAX_BYTES as PDF_MAX_BYTES, PdfInputError, extract_pdf_text
 from tools.attachment_help import unsupported_attachment_reply
 from tools.maps_search import find_map_cards, parse_map_search_request
@@ -370,6 +371,23 @@ async def deliver_mini_orders(user_id, result):
         await bot.send_message(chat_id=user_id, text=text,
                                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                                disable_web_page_preview=True)
+
+
+async def deliver_mini_company(user_id, company):
+    """Send only an explicitly selected owner-entered note to its owner."""
+    if not is_allowed(user_id):
+        raise RuntimeError("Private delivery not allowed")
+    private = await bot.get_chat(user_id)
+    if private.id != user_id or private.type != "private":
+        raise RuntimeError("Private delivery not available")
+    observation = {
+        "unknown": "Не проверял", "existing": "Сам открыл сайт компании",
+        "not_found": "Сам искал, но не нашёл сайт",
+    }[company["observation"]]
+    text = (f"📒 NOVA · ручная запись компании\n\n{company['name']} · {company['category']}\n"
+            f"Моя проверка сайта: {observation}\n\n{company['draft']}\n\n"
+            "Черновик для ручной проверки. Сообщение компании не отправлено.")
+    await bot.send_message(chat_id=user_id, text=text, disable_web_page_preview=True)
 
 
 async def offer_order_search(message, raw_request, user_id):
@@ -1414,7 +1432,9 @@ async def main():
             runner = web.AppRunner(
                 create_mini_api(TOKEN, ALLOWED_USER_IDS, MINI_APP_URL, mini_app_search,
                                 history=LeadHistory(DATA_DIR / "nova_lead_history.db"),
-                                deliver=deliver_mini_orders),
+                                deliver=deliver_mini_orders,
+                                companies=CompanyNotebook(DATA_DIR / 'nova_company_notebook.db'),
+                                deliver_company=deliver_mini_company),
                 access_log=None,
             )
             await runner.setup()
