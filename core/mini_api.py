@@ -476,7 +476,7 @@ def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=No
             action = payload.get("action")
             if action == "list" and set(payload) == {"init_data", "action"}:
                 return json_reply({"companies": companies.list(user_id),
-                                   "note": "Сохранены только твои ручные записи, до 10 компаний за 30 дней. "
+                                   "note": "Сохранены только твои ручные записи, до 10 активных записей, срок хранения 30 дней. "
                                            "Справочные карточки не сохраняются. Сведения не проверены."})
             if action == "save" and set(payload) == {"init_data", "action", "request_id", "name",
                                                      "category", "observation", "draft"}:
@@ -491,8 +491,22 @@ def create_mini_api(token, allowed_user_ids, mini_app_url, search, *, history=No
                 if state == "mismatch":
                     raise MiniApiError(409, "request_conflict", "Этот идентификатор относится к другой записи.")
                 if state == "limit":
-                    raise MiniApiError(429, "notebook_limit", "Достигнут лимит 10 компаний за 30 дней.")
+                    raise MiniApiError(429, "notebook_limit", "Достигнут лимит 10 активных компаний.")
+                if state == "deleted":
+                    raise MiniApiError(409, "company_deleted", "Запись была удалена. Подготовь новый черновик, если нужна новая запись.")
+                if state == "identifier_limit":
+                    raise MiniApiError(429, "notebook_identifier_limit", "Достигнут лимит новых записей за 30 дней.")
                 return json_reply({"company": row})
+            if action == "delete" and set(payload) == {"init_data", "action", "id"}:
+                if payload["id"] is None:
+                    raise MiniApiError(400, "invalid_request_id", "Неверный идентификатор записи.")
+                identifier = job_id(payload["id"])
+                result = companies.delete(user_id, identifier)
+                if result == "missing":
+                    raise MiniApiError(404, "company_missing", "Запись недоступна.")
+                if result == "pending":
+                    raise MiniApiError(409, "company_delivery_pending", "Дождись завершения отправки себе.")
+                return json_reply({"deleted": True, "id": identifier})
             if action == "deliver" and set(payload) == {"init_data", "action", "id"}:
                 if payload["id"] is None:
                     raise MiniApiError(400, "invalid_request_id", "Неверный идентификатор записи.")

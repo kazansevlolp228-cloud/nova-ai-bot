@@ -56,3 +56,31 @@ test("unsigned, edited contact and stale session rejected; no automatic sending"
   const b=setup();b.generate();const editor=b.$("lead-company-draft").children[0].children.find(e=>e.tagName==="TEXTAREA");editor.value="https://example.com";editor.handlers.input[0]();assert.equal(b.$("lead-company-save").disabled,true);await b.save();assert.equal(b.calls.length,0);
   let resolve;const c=setup({responses:[()=>new Promise(r=>resolve=r)]});const pending=c.refresh();c.tg.initData="different-fixture";resolve({status:200,ok:true,json:async()=>({companies:[fixtureRecord]})});await pending;assert.equal(c.$("lead-companies-list").children.length,0);
 });
+test("delete requires explicit selected-card confirmation; cancel does nothing and reopen stays empty",async()=>{
+  const keep={...fixtureRecord,id:"468a9cfb-ee24-4d08-9c88-a1bcd2db999f",name:"Тест Сервис"};
+  const a=setup({responses:[{data:{companies:[fixtureRecord,keep]}},{data:{deleted:true,id:fixtureRecord.id}}]});
+  await a.refresh();
+  const button=(label,index=0)=>a.$("lead-companies-list").children[index].children.find(e=>e.textContent===label);
+  button("Удалить из NOVA").onclick();
+  assert.equal(a.calls.length,1);
+  assert.ok(a.$("lead-companies-list").children[0].children.some(e=>e.textContent.includes("Копии, уже отправленные в твой чат, останутся")));
+  button("Отмена").onclick();assert.equal(a.calls.length,1);
+  assert.equal(button("Да, удалить запись"),undefined);
+  button("Удалить из NOVA").onclick();await button("Да, удалить запись").onclick();
+  assert.equal(a.calls.length,2);
+  assert.equal(a.calls[1].params.action,"delete");assert.equal(a.calls[1].params.id,fixtureRecord.id);
+  assert.equal(a.$("lead-companies-list").children.length,1);
+  assert.equal(a.$("lead-companies-list").children[0].children[0].textContent,keep.name);
+  const reopened=setup({responses:[{data:{companies:[keep]}}]});await reopened.refresh();
+  assert.equal(reopened.$("lead-companies-list").children.length,1);
+  assert.equal(reopened.$("lead-companies-list").children[0].children[0].textContent,keep.name);
+});
+test("pending send forbids deletion; rejected auth wipes list and never deletes blindly",async()=>{
+  const a=setup({responses:[{data:{companies:[{...fixtureRecord,delivery_state:"pending"}]}}]});await a.refresh();
+  const remove=a.$("lead-companies-list").children[0].children.find(e=>e.textContent==="Удалить из NOVA");
+  assert.equal(remove.disabled,true);remove.onclick();assert.equal(a.calls.length,1);
+  const b=setup({responses:[{data:{companies:[fixtureRecord]}},{status:403}]});await b.refresh();
+  const btn=label=>b.$("lead-companies-list").children[0].children.find(e=>e.textContent===label);
+  btn("Удалить из NOVA").onclick();await btn("Да, удалить запись").onclick();
+  assert.equal(b.$("lead-companies-list").children.length,0);
+});

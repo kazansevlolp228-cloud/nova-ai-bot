@@ -51,6 +51,40 @@ class NotebookStorage(unittest.TestCase):
             now[0] += RETENTION_SECONDS + 1
             self.assertEqual(restarted.list(OWNER), [])
 
+    def test_owner_delete_replay_tombstone_and_bounded_slots(self):
+        with tempfile.TemporaryDirectory() as folder, patch("core.company_notebook.MAX_COMPANY_IDENTIFIERS", 3):
+            path = Path(folder) / "notes.db"
+            now = [1000]
+            store = CompanyNotebook(path, clock=lambda: now[0])
+            first, second, third = new_id(), new_id(), new_id()
+            store.save(OWNER, first, note(), delivery_possible=True)
+            store.save(OWNER, second, note(), delivery_possible=True)
+            store.save(OWNER, third, note(), delivery_possible=True)
+            store.save(OTHER, first, note(), delivery_possible=True)
+            self.assertEqual(store.delete(OTHER, second), "missing")
+            self.assertEqual(store.delete(OWNER, first), "deleted")
+            self.assertEqual(store.delete(OWNER, first), "deleted")
+            self.assertEqual(store.save(OWNER, first, note(), delivery_possible=True)[0], "deleted")
+            self.assertEqual(store.save(OWNER, new_id(), note(), delivery_possible=True)[0], "identifier_limit")
+            self.assertIsNone(store.get(OWNER, first))
+            self.assertIsNotNone(store.get(OTHER, first))
+            self.assertFalse(store.claim_delivery(OWNER, first))
+            self.assertTrue(store.claim_delivery(OWNER, second))
+            self.assertEqual(store.delete(OWNER, second), "pending")
+            store.delivery_finished(OWNER, second, sent=True)
+            self.assertEqual(store.delete(OWNER, second), "deleted")
+            self.assertEqual(store.delete(OWNER, third), "deleted")
+            restarted = CompanyNotebook(path, clock=lambda: now[0])
+            self.assertEqual(restarted.list(OWNER), [])
+            self.assertEqual(restarted.delete(OWNER, first), "deleted")
+            self.assertEqual(restarted.save(OWNER, first, note(), delivery_possible=True)[0], "deleted")
+            with restarted._transaction() as db:
+                self.assertEqual([col[1] for col in db.execute("PRAGMA table_info(company_deleted)")],
+                                 ["owner", "id", "deleted_at"])
+                self.assertEqual(db.execute("SELECT count(*) FROM company_notes WHERE owner=?", (str(OWNER),)).fetchone()[0],0)
+            now[0] += RETENTION_SECONDS + 1
+            self.assertEqual(restarted.save(OWNER, new_id(), note(), delivery_possible=True)[0], "created")
+
     def test_invalid_manual_notes_are_not_stored(self):
         with tempfile.TemporaryDirectory() as folder:
             store = CompanyNotebook(Path(folder) / "notes.db")
@@ -102,6 +136,23 @@ class NotebookHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("list"))[1]["companies"][0]["delivery_state"], "sent")
         self.search.assert_not_awaited()
 
+    async def test_delete_exact_item_no_delivery_and_no_recreation(self):
+        entry, keep = new_id(), new_id()
+        await self.call("save", request_id=entry, **note())
+        await self.call("save", request_id=keep, **note())
+        await self.call("save", uid=OTHER, request_id=entry, **note())
+        self.assertEqual((await self.call("delete", uid=OTHER, id=keep))[0],404)
+        self.assertEqual((await self.call("delete", id=entry, recipient=OTHER))[0],400)
+        self.assertEqual((await self.call("delete", id=entry, init_data=""))[0],401)
+        self.assertEqual((await self.call("delete", id=entry, headers={"Origin":"https://evil.example"}))[0],403)
+        self.assertEqual(await self.call("delete", id=entry),(200,{"deleted":True,"id":entry}))
+        self.assertEqual(await self.call("delete", id=entry),(200,{"deleted":True,"id":entry}))
+        self.assertEqual((await self.call("save", request_id=entry, **note()))[0],409)
+        self.assertEqual((await self.call("deliver", id=entry))[0],404)
+        self.assertEqual([row["id"] for row in (await self.call("list"))[1]["companies"]],[keep])
+        self.assertEqual([row["id"] for row in (await self.call("list",uid=OTHER))[1]["companies"]],[entry])
+        self.delivery.assert_not_awaited()
+
     async def test_bounded_actions_and_independent_owner_limit(self):
         for _ in range(90):
             self.assertEqual((await self.call("list"))[0], 200)
@@ -121,6 +172,7 @@ class NotebookHTTP(unittest.IsolatedAsyncioTestCase):
         pending = asyncio.create_task(self.call("deliver", id=entry))
         await asyncio.wait_for(started.wait(), timeout=3)
         self.assertEqual((await self.call("deliver", id=entry))[1]["company"]["delivery_state"], "pending")
+        self.assertEqual((await self.call("delete", id=entry))[0],409)
         pending.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await pending

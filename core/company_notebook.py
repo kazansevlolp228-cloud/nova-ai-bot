@@ -12,6 +12,8 @@ from core.lead_history import request_digest, RETENTION_SECONDS
 from memory.database import contains_sensitive_secret
 
 MAX_COMPANIES = 10
+# Reserve a bounded identifier budget so every active note can be deleted.
+MAX_COMPANY_IDENTIFIERS = 100
 OBSERVATIONS = {"unknown", "existing", "not_found"}
 _CONTACT = re.compile(
     r"@|(?:https?://|www\.|t\.me/|telegram\.me/|mailto:|tel:)|"
@@ -78,6 +80,12 @@ class CompanyNotebook:
                     PRIMARY KEY(owner,id)
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS company_deleted (
+                    owner TEXT NOT NULL, id TEXT NOT NULL, deleted_at INTEGER NOT NULL,
+                    PRIMARY KEY(owner,id)
+                )
+            """)
             db.execute("UPDATE company_notes SET delivery_state='failed' WHERE delivery_state='sending'")
             self._purge(db)
 
@@ -98,6 +106,8 @@ class CompanyNotebook:
 
     def _purge(self, db):
         db.execute("DELETE FROM company_notes WHERE created_at < ? AND delivery_state!='sending'",
+                   (int(self.clock()) - RETENTION_SECONDS,))
+        db.execute("DELETE FROM company_deleted WHERE deleted_at < ?",
                    (int(self.clock()) - RETENTION_SECONDS,))
 
     @staticmethod
@@ -131,8 +141,14 @@ class CompanyNotebook:
             row = db.execute("SELECT * FROM company_notes WHERE owner=? AND id=?", (owner, identifier)).fetchone()
             if row:
                 return ("duplicate", self._row(row)) if row["digest"] == digest else ("mismatch", None)
-            if db.execute("SELECT count(*) FROM company_notes WHERE owner=?", (owner,)).fetchone()[0] >= MAX_COMPANIES:
+            if db.execute("SELECT 1 FROM company_deleted WHERE owner=? AND id=?", (owner, identifier)).fetchone():
+                return "deleted", None
+            active = db.execute("SELECT count(*) FROM company_notes WHERE owner=?", (owner,)).fetchone()[0]
+            if active >= MAX_COMPANIES:
                 return "limit", None
+            deleted = db.execute("SELECT count(*) FROM company_deleted WHERE owner=?", (owner,)).fetchone()[0]
+            if active + deleted >= MAX_COMPANY_IDENTIFIERS:
+                return "identifier_limit", None
             # Identifiers are caller-generated once per explicit save; never create one
             # implicitly on retry, even if the previous response was lost.
             db.execute("INSERT INTO company_notes VALUES (?,?,?,?,?,?,?,?,?)", (
@@ -140,6 +156,27 @@ class CompanyNotebook:
                 note["observation"], note["draft"], "not_sent" if delivery_possible else "unavailable"))
             return "created", self._row(db.execute("SELECT * FROM company_notes WHERE owner=? AND id=?",
                                                    (owner, identifier)).fetchone())
+
+    def delete(self, owner, identifier):
+        """Remove only the selected owner's note; never mutate sent chat copies."""
+        owner = str(owner)
+        with self._transaction() as db:
+            self._purge(db)
+            row = db.execute("SELECT delivery_state FROM company_notes WHERE owner=? AND id=?",
+                             (owner, identifier)).fetchone()
+            if row is None:
+                if db.execute("SELECT 1 FROM company_deleted WHERE owner=? AND id=?",
+                              (owner, identifier)).fetchone():
+                    return "deleted"
+                return "missing"
+            if row["delivery_state"] == "sending":
+                return "pending"
+            # Every saved active note reserved a slot in the total identifier
+            # budget, so this tombstone cannot exceed that bound.
+            db.execute("INSERT INTO company_deleted VALUES (?,?,?)",
+                       (owner, identifier, int(self.clock())))
+            db.execute("DELETE FROM company_notes WHERE owner=? AND id=?", (owner, identifier))
+            return "deleted"
 
     def claim_delivery(self, owner, identifier):
         with self._transaction() as db:

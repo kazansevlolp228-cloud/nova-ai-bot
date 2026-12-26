@@ -428,7 +428,7 @@
     finally{clearTimeout(timer);if(id===seq){active=null;search.disabled=false;}if(kind==="orders")refreshHistory();}
   };
   // Private notebook. Directory search cards never enter this code path.
-  let companyEditor=null, companyRequest=null, companyBusy=false, companyRows=[], companyAuth="";
+  let companyEditor=null, companyRequest=null, companyBusy=false, companyRows=[], companyAuth="", companyDeleteId="";
   const uncertainCompanyDeliveries=new Set();
   const companyConsent=$("lead-company-consent"),companySave=$("lead-company-save"),companyHint=$("lead-companies-status"),companyList=$("lead-companies-list");
   const companyPrivate=s=>privateText(s)||/(?:mailto:|tel:|telegram\.me\/|\b[\w-]+(?:\.[\w-]+)+\.(?:ru|com|net|org)\b|\b[\w-]+\.(?:ru|com|net|org|рф)\b|bearer|secret key|паспорт|номер карты|[<>\p{Cf}])/iu.test(s);
@@ -443,7 +443,7 @@
   function syncCompanySave(){if(companySave)companySave.disabled=companyBusy||!companyPayload();}
   function resetCompanyDraft(){companyEditor=null;companyRequest=null;if(companyConsent)companyConsent.checked=false;syncCompanySave();}
   function clearCompanyAccess(){
-    companyRows=[];companyAuth="";uncertainCompanyDeliveries.clear();companyList?.replaceChildren();
+    companyRows=[];companyAuth="";companyDeleteId="";uncertainCompanyDeliveries.clear();companyList?.replaceChildren();
     if(companyConsent)companyConsent.checked=false;
     companyRequest=null;syncCompanySave();
   }
@@ -459,7 +459,21 @@
       const card=elem("article","lead-history-item");
       card.append(elem("b","",row.name),elem("small","",row.category+" · "+({existing:"Ты открыл сайт",not_found:"Ты искал, но не нашёл сайт; отсутствие не доказано",unknown:"Сайт не проверен"}[row.observation])),elem("small","",displaySearchTime(row.created_at)),elem("small","",companyState(uncertainCompanyDeliveries.has(row.id)&&row.delivery_state==="not_sent"?"pending":row.delivery_state)),draftBox(row.draft,"Ручной черновик"));
       const send=elem("button","","Отправить себе в чат");send.type="button";send.disabled=companyBusy||row.delivery_state!=="not_sent"||uncertainCompanyDeliveries.has(row.id);
-      send.onclick=()=>companyAction("deliver",{id:row.id});card.append(send);companyList.append(card);
+      send.onclick=()=>companyAction("deliver",{id:row.id});card.append(send);
+      if(companyDeleteId===row.id&&!companyBusy&&row.delivery_state!=="pending"){
+        const warning=elem("p","lead-note","Удалится только эта запись в Mini App. Копии, уже отправленные в твой чат, останутся.");
+        const confirm=elem("button","","Да, удалить запись");confirm.type="button";
+        confirm.onclick=()=>companyDeleteId===row.id?companyAction("delete",{id:row.id}):undefined;
+        const cancel=elem("button","","Отмена");cancel.type="button";
+        cancel.onclick=()=>{companyDeleteId="";renderCompanies();};
+        card.append(warning,confirm,cancel);
+      }else{
+        const remove=elem("button","","Удалить из NOVA");remove.type="button";
+        remove.disabled=companyBusy||row.delivery_state==="pending";
+        remove.onclick=()=>{if(remove.disabled)return;companyDeleteId=row.id;renderCompanies();};
+        card.append(remove);
+      }
+      companyList.append(card);
     }
   }
   async function companyAction(action,payload={}){
@@ -468,13 +482,16 @@
     if(!init||!url){clearCompanyAccess();companyHint.textContent="Открой Mini App из Telegram на сервере NOVA.";return;}
     if(companyAuth&&companyAuth!==init){clearCompanyAccess();companyHint.textContent="Сеанс изменился, обнови список.";return;}
     if(action==="deliver"&&(!companyRows.some(row=>row.id===payload.id&&row.delivery_state==="not_sent")||uncertainCompanyDeliveries.has(payload.id)))return;
+    if(action==="delete"&&(companyDeleteId!==payload.id||!companyRows.some(row=>row.id===payload.id&&row.delivery_state!=="pending")))return;
+    companyDeleteId="";
     companyBusy=true;syncCompanySave();renderCompanies();
-    companyHint.textContent=action==="save"?"Сохраняю…":action==="deliver"?"Отправляю только тебе…":"Загружаю мои компании…";
+    companyHint.textContent=action==="save"?"Сохраняю…":action==="deliver"?"Отправляю только тебе…":action==="delete"?"Удаляю выбранную запись…":"Загружаю мои компании…";
     const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
     try{
       const response=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({init_data:init,action,...payload}),credentials:"omit",redirect:"error",cache:"no-store",referrerPolicy:"no-referrer",signal:controller.signal});
       if(tg?.initData!==init){clearCompanyAccess();companyHint.textContent="Сеанс изменился, открой приложение заново.";return;}
       if(response.status===401||response.status===403){clearCompanyAccess();companyHint.textContent="Доступ к моим компаниям не подтверждён. Открой Mini App заново.";return;}
+      if(action==="delete"&&response.status===409){companyHint.textContent="Дождись завершения отправки себе и обнови список.";return;}
       if(!response.ok)throw Error("rejected");
       const data=await response.json();if(tg?.initData!==init){clearCompanyAccess();companyHint.textContent="Сеанс изменился.";return;}
       companyAuth=init;
@@ -482,6 +499,14 @@
         if(!Array.isArray(data?.companies))throw Error("invalid");
         companyRows=data.companies.slice(0,10).filter(validCompany);
         companyHint.textContent=companyRows.length?"Сохранённые ручные заметки.":"Мои компании пока пусты.";
+      }else if(action==="delete"){
+        if(data?.deleted!==true||data.id!==payload.id)throw Error("invalid deletion");
+        companyRows=companyRows.filter(row=>row.id!==payload.id);
+        uncertainCompanyDeliveries.delete(payload.id);
+        if(companyRequest?.id===payload.id){
+          $("lead-company-draft").replaceChildren();$("lead-company-status").textContent="Запись удалена. Если нужна новая, подготовь черновик заново.";resetCompanyDraft();
+        }
+        companyHint.textContent="Запись удалена из Mini App. Копия в чате не затронута.";
       }else{
         if(!validCompany(data?.company))throw Error("invalid");
         const row=data.company;
@@ -491,7 +516,7 @@
     }catch{
       if(tg?.initData!==init){clearCompanyAccess();companyHint.textContent="Сеанс изменился.";return;}
       if(action==="deliver"){uncertainCompanyDeliveries.add(payload.id);companyRows=companyRows.map(row=>row.id===payload.id?{...row,delivery_state:"pending"}:row);}
-      companyHint.textContent=action==="deliver"?"Отправка не подтверждена. Не повторяй; проверь свой чат и обнови список.":action==="save"?"Сохранение не подтверждено. Можно повторить сохранение того же текста.":"Не удалось обновить список. Попробуй позже.";
+      companyHint.textContent=action==="deliver"?"Отправка не подтверждена. Не повторяй; проверь свой чат и обнови список.":action==="save"?"Сохранение не подтверждено. Можно повторить сохранение того же текста.":action==="delete"?"Удаление не подтверждено. Обнови список, прежде чем повторять.":"Не удалось обновить список. Попробуй позже.";
     }finally{clearTimeout(timer);companyBusy=false;renderCompanies();syncCompanySave();}
   }
   companyConsent?.addEventListener("change",syncCompanySave);
