@@ -9,17 +9,18 @@ class El{
   constructor(tagName="DIV"){this.tagName=tagName;this.textContent="";this.value="";this.children=[];this.handlers={};this.hidden=false;this.checked=false;this.options=[];this.dataset={};this.style={};this.classList={contains:()=>true};}
   append(...x){this.children.push(...x)} replaceChildren(){this.children=[]}
   addEventListener(n,f){(this.handlers[n]??=[]).push(f)} setAttribute(){} focus(){} select(){}
-  after(x){this.afterNode=x;}
+  after(x){this.afterNode=x;this.afterCount=(this.afterCount||0)+1;}
+  remove(){this.removed=true;}
 }
-function setup({init="signed-fixture",responses=[]}={}){
+function setup({init="signed-fixture",responses=[],clipboard,copyTimers}={}){
   const nodes={},$=id=>nodes[id]??(nodes[id]=new El()),calls=[];
   $("lead-form").querySelector=()=>({value:"business"});$("lead-form").querySelectorAll=()=>[];$("lead-count").value="5";
   $("lead-source").value="osm";$("lead-company-observation").value="unknown";
   let ids=0;
   const tg={initData:init},win={Telegram:{WebApp:tg},NOVACompanyDraft:{createCompanyDraft}};
   const ctx={window:win,document:{getElementById:$,createElement:n=>new El(n.toUpperCase()),querySelector:()=>({content:"/api/leads"}),querySelectorAll:()=>[],addEventListener(){}},
-    navigator:{},location:{origin:"https://bot-1796828105-5685-finux2.bothost.tech"},URL,AbortController,JSON,Date,Intl,Number,Blob,
-    crypto:{randomUUID:()=>{ids++;return fixtureRecord.id;}},setTimeout:()=>0,clearTimeout(){},fetch:async(url,params)=>{
+    navigator:clipboard?{clipboard}:{},location:{origin:"https://bot-1796828105-5685-finux2.bothost.tech"},URL,AbortController,JSON,Date,Intl,Number,Blob,
+    crypto:{randomUUID:()=>{ids++;return fixtureRecord.id;}},setTimeout:(fn,delay)=>{if(delay===2000&&copyTimers)copyTimers.push(fn);return 0;},clearTimeout(){},fetch:async(url,params)=>{
       calls.push({url,params:JSON.parse(params.body)});
       const next=responses.shift();if(next instanceof Error)throw next;
       if(typeof next==="function")return next();
@@ -83,4 +84,32 @@ test("pending send forbids deletion; rejected auth wipes list and never deletes 
   const btn=label=>b.$("lead-companies-list").children[0].children.find(e=>e.textContent===label);
   btn("Удалить из NOVA").onclick();await btn("Да, удалить запись").onclick();
   assert.equal(b.$("lead-companies-list").children.length,0);
+});
+
+
+test("clipboard denial uses one selector, reflects user edits, and recovers without extra requests",async()=>{
+  const copied=[],copyTimers=[];let denied=true;
+  const a=setup({copyTimers,clipboard:{writeText:async text=>{if(denied)throw Error("blocked");copied.push(text);}}});
+  a.generate();
+  const area=a.$("lead-company-draft").children[0];
+  const editor=area.children.find(el=>el.tagName==="TEXTAREA");
+  const button=area.children.find(el=>el.textContent==="Скопировать отклик");
+  await button.onclick();const preview=button.afterNode;
+  assert.equal(preview.value,editor.value);assert.equal(button.afterCount,1);
+  assert.equal(button.textContent,"Выдели и скопируй текст вручную");
+  editor.value="Обновлённый черновик";
+  await button.onclick();assert.equal(button.afterCount,1);assert.equal(button.afterNode,preview);
+  assert.equal(preview.value,editor.value);
+  denied=false;await button.onclick();assert.equal(preview.removed,true);
+  assert.deepEqual(copied,[editor.value]);assert.equal(button.textContent,"Скопировано");
+  copyTimers.at(-1)();assert.equal(button.textContent,"Скопировать отклик");
+  assert.equal(a.calls.length,0);
+});
+
+test("a second copy click while clipboard is busy does not repeat the write",async()=>{
+  let resolve,writes=0;
+  const a=setup({clipboard:{writeText:()=>{writes++;return new Promise(r=>resolve=r);}}});
+  a.generate();const button=a.$("lead-company-draft").children[0].children.find(el=>el.textContent==="Скопировать отклик");
+  const pending=button.onclick();await button.onclick();assert.equal(writes,1);
+  resolve();await pending;assert.equal(button.textContent,"Скопировано");assert.equal(a.calls.length,0);
 });

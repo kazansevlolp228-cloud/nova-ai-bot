@@ -35,14 +35,30 @@
     if(tg?.openLink)a.addEventListener("click",event=>{event.preventDefault();try{tg.openLink(url);}catch{window.open(url,"_blank","noopener,noreferrer");}});
     return a;
   }
+  // Keep the manual selector unique for each button. Some Telegram WebViews
+  // expose Clipboard API but reject writes, including on repeated attempts.
+  const copyStates=new WeakMap();
   async function copyDraft(text,button){
-    let ok=false;
-    try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);ok=true;}}catch{}
-    if(!ok){const a=elem("textarea","");a.value=text;a.readOnly=true;a.setAttribute("aria-label","Текст отклика");a.style.width="100%";button.after(a);a.focus();a.select();
-      try{ok=Boolean(document.execCommand?.("copy"));}catch{}
-      if(ok)a.remove();}
-    button.textContent=ok?"Скопировано":"Выдели и скопируй текст вручную";
-    if(ok)setTimeout(()=>{button.textContent="Скопировать отклик";},2000);
+    let item=copyStates.get(button);
+    if(!item){item={label:button.textContent,preview:null,timer:null,busy:false};copyStates.set(button,item);}
+    if(item.busy)return;
+    if(item.timer!==null){clearTimeout(item.timer);item.timer=null;}
+    item.busy=true;
+    try{
+      let ok=false;
+      try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);ok=true;}}catch{}
+      if(!ok){
+        if(button.isConnected===false)return;
+        let preview=item.preview;
+        if(!preview){preview=elem("textarea","");preview.readOnly=true;preview.setAttribute("aria-label","Текст для копирования");preview.style.width="100%";button.after(preview);item.preview=preview;}
+        preview.value=text;preview.focus();preview.select();
+        try{ok=Boolean(document.execCommand?.("copy"));}catch{}
+      }
+      if(ok&&item.preview){item.preview.remove();item.preview=null;}
+      if(button.isConnected===false)return;
+      button.textContent=ok?"Скопировано":"Выдели и скопируй текст вручную";
+      if(ok)item.timer=setTimeout(()=>{button.textContent=item.label;item.timer=null;},2000);
+    }finally{item.busy=false;}
   }
   function draftBox(text,label="Черновик отклика",manualSave=false){
     const area=elem("div","lead-draft");area.append(elem("b","lead-index",label),elem("p","",text));
