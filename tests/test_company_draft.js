@@ -45,6 +45,16 @@ test("drafts never assert problems, commercial outcome or interest",()=>{
   }
 });
 
+test("three local variants are niche-specific and do not invent problems or prices",()=>{
+  for(const cat of ["шиномонтаж","клининг","салон красоты","ремонт музыкальных инструментов"]){
+    const result=make(cat);
+    assert.equal(result.variants.length,3);assert.equal(result.variants[0].text,result.text);
+    assert.equal(new Set(result.variants.map(v=>v.text)).size,3);
+    for(const v of result.variants){assert(v.text.length<=700);assert.match(v.text,/Вектор/);assert.match(v.text,/\?/);assert.doesNotMatch(v.text,/нет сайта|теряете|гарантир|\d+%|₽/i);}
+  }
+  assert.equal(make("шиномонтаж","unknown","Иван").ok,false);
+});
+
 test("Mini App one-company submit handler is local and clears old draft after edits",()=>{
   const fs=require("node:fs"),vm=require("node:vm"),path=require("node:path");
   class El {
@@ -71,6 +81,9 @@ test("Mini App one-company submit handler is local and clears old draft after ed
   assert.equal(elements["lead-manual-company"].hidden,false);
   name.value="Вектор";cat.value="шиномонтаж";
   btn.onclick();assert.match(box.text(),/Вектор.*диаметра колёс/);assert.equal(box.children.length,1);
+  const generated=box.children[0],editor=generated.children.find(e=>e.tagName==="TEXTAREA"),choices=generated.children.find(e=>e.children.some(c=>c.textContent==="Если клиент проявил интерес"));
+  choices.children.find(c=>c.textContent==="Если клиент проявил интерес").onclick();assert.match(editor.value,/согласовать задачу/);assert.equal(calls,0);
+  choices.children.find(c=>c.textContent==="Короткий вопрос").onclick();assert.match(editor.value,/Подскажите, рассматриваете/);assert.equal(calls,0);
   cat.value="клининг";cat.listeners.input();assert.equal(box.children.length,0);
   btn.onclick();assert.match(box.text(),/калькулятор уборки/);
   observation.value="existing";observation.listeners.change();assert.equal(box.children.length,0);

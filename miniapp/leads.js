@@ -555,7 +555,18 @@
       try{const url=URL.createObjectURL(new Blob([editor.value+"\n"],{type:"text/plain;charset=utf-8"}));const a=elem("a","","");a.href=url;a.download="nova-draft.txt";a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);download.textContent="Если браузер поддерживает загрузку, файл появится в загрузках";}
       catch{download.textContent="Не удалось скачать. Скопируй черновик вручную.";}
     };
-    area.append(elem("b","lead-index","Ручной черновик (без ИИ)"),editor,copy,download);box.append(area);syncCompanySave();
+    const choices=elem("div","lead-history-export-actions"), choiceLabel=elem("small","","Варианты для согласованного общения. Выбор заменит текущий текст в редакторе.");
+    for(const variant of (result.variants||[])){
+      const button=elem("button","lead-manual-link",variant.label);button.type="button";
+      button.setAttribute?.("aria-pressed",String(variant.id==="short"));
+      button.onclick=()=>{
+        if(companyBusy||companyEditor!==editor)return;
+        editor.value=variant.text;
+        for(const peer of choices.children)peer.setAttribute?.("aria-pressed",String(peer===button));
+        syncCompanySave();
+      };choices.append(button);
+    }
+    area.append(elem("b","lead-index","Ручной черновик (без ИИ)"),editor,choiceLabel,choices,copy,download);box.append(area);syncCompanySave();
   };
   $("lead-make-draft").onclick=()=>{const output=$("lead-draft-status"),box=$("lead-pasted-draft");box.replaceChildren();const text=pasted.value.trim();if(manual.hidden||text.length<12||text.length>700||privateText(text)){output.textContent="Вставь описание публичной задачи от 12 до 700 символов без личных данных, ссылок и ключей.";return;}
     const normalized=text.replace(/\s+/g," "),raw=normalized.slice(0,115),excerpt=normalized.length>115?(raw.lastIndexOf(" ")>55?raw.slice(0,raw.lastIndexOf(" "))+"…":raw+"…"):raw;

@@ -28,7 +28,7 @@
     const normalized = value.trim().replace(/\s+/gu," ").replace(/[«»"]/g,"").trim();
     const words=normalized.split(" ");
     const likelyPersonal=words.length===2 && words.every(w=>/^[А-ЯЁ][а-яё-]+$/u.test(w)) && words.some(w=>FIRST_NAME.test(w));
-    if(likelyPersonal)return "";
+    if(likelyPersonal||FIRST_NAME.test(normalized))return "";
     if(normalized.length < 2 || !/\p{L}/u.test(normalized) || PERSON.test(normalized) || FULL_NAME.test(normalized)) return "";
     if(!/^[\p{L}\p{N}\p{M} .,'’&+()\-–—]+$/u.test(normalized))return "";
     return normalized;
@@ -44,7 +44,20 @@
     // "not_found" is just a user's observation, never evidence of site absence.
     const intro="Здравствуйте! Подскажите, "+question+"?";
     const close=" Если актуально, могу обсудить детали.";
-    return {ok:true,text:intro+close,niche:rule.id,error:""};
+    // The user selects a version; generating one never sends or stores it.
+    const text=intro+close;
+    const variants=[
+      {id:"short",label:"Короткий вопрос",text},
+      {id:"details",label:"Если клиент проявил интерес",text:
+        "Здравствуйте! Для "+company+" можно обсудить "+rule.feature+". " +
+        "Предлагаю сначала согласовать задачу и удобный для ваших клиентов сценарий. " +
+        "Какие возможности важны в первой версии? После уточнения смогу оценить объём, стоимость и сроки."},
+      {id:"clarify",label:"Уточнить требования",text:
+        "Подскажите, пожалуйста, как сейчас устроена работа с заявками в компании «"+name+"»? " +
+        "Было бы полезно обсудить "+rule.detail+"? " +
+        "Если расскажете о текущем процессе, смогу предложить вариант под ваши требования."}
+    ];
+    return {ok:true,text,niche:rule.id,variants,error:""};
   }
   return Object.freeze({createCompanyDraft});
 });
