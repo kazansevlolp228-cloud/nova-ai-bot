@@ -25,6 +25,10 @@ class IntentTests(unittest.TestCase):
             "Мне нужен демо сайт кафе",
             "Пожалуйста, разработай рабочий интернет-магазин",
             "Создай\nтестовый сайт с белым фоном",
+            "Создай для шиномонтажа «Вектор» сайт с белым фоном",
+            "Разработай для кафе современный адаптивный сайт",
+            "Хочу для музея лендинг с афишей",
+            "Сделай пожалуйста для кофейни премиальный сайт",
         ):
             with self.subTest(prompt=prompt):
                 self.assertEqual(site_request(prompt), prompt)
@@ -48,6 +52,11 @@ class IntentTests(unittest.TestCase):
             "Поищи тестовый сайт",
             "Сделай не сайт, а бот",
             "Создай техническое задание на сайт",
+            "Создай для кафе текст про сайт",
+            "Разработай для магазина техническое задание на сайт",
+            "Сделай для салона логотип и сайт",  # Ambiguous multi-deliverable; stay in chat.
+            "Подскажи как сделать для кафе сайт",
+            "Создай для кофейни не сайт, а бот",
         ):
             with self.subTest(prompt=prompt):
                 self.assertIsNone(site_request(prompt))
@@ -89,4 +98,9 @@ class DispatcherIntentTests(unittest.IsolatedAsyncioTestCase):
             await dispatch("Как создать тестовый сайт?")
             ordinary.assert_called_once()
             self.assertIn("Ответ на вопрос",sent[-1].text)
+            target_first = "Создай для шиномонтажа «Вектор» сайт с белым фоном и формой записи."
+            await dispatch(target_first)
+            self.assertIn(target_first, sent[-1].text)
+            self.assertTrue(any(button.callback_data.startswith("site:yes:") for row in sent[-1].reply_markup.inline_keyboard for button in row))
+            ordinary.assert_called_once()  # No inference before confirmation.
         await client.session.close()

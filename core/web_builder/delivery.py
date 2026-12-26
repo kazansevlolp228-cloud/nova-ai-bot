@@ -35,6 +35,23 @@ SITE_COMMAND = re.compile(
     + r"(?:" + _SITE_MODIFIER + r"[,\s]+){0,8}" + _SITE_NOUN + r"\b",
     re.I,
 )
+# Russian requests often put the customer's niche/name before the object:
+# «Сделай для мастерской Вектор сайт». Only an explicit build verb + «для»
+# + a bounded recipient phrase qualifies; other deliverables stay in chat.
+SITE_TARGET_COMMAND = re.compile(
+    r"^(?:пожалуйста[, ]+)?" + _BUILD_START + r"[,\s]+"
+    + r"(?:" + _SITE_MODIFIER + r"[,\s]+){0,4}для\s+"
+    + r"(?P<target>(?:[\w«\"'][\w«»\"'&-]{0,40}\s+){1,8}?)"
+    + r"(?:" + _SITE_MODIFIER + r"[,\s]+){0,5}" + _SITE_NOUN + r"\b(?![-–])",
+    re.I,
+)
+_TARGET_OTHER_TASK = re.compile(
+    r"(?<!\w)(?:не|текст\w*|описани\w*|пост\w*|промпт\w*|план\w*|"
+    r"макет\w*|дизайн\w*|сценари\w*|логотип\w*|стать\w*|реклам\w*|"
+    r"структур\w*|презентаци\w*|ссылк\w*|бот\w*|зада\w*|"
+    r"аудит\w*|анализ\w*|обзор\w*|инструкци\w*|список|"
+    r"задани\w*|о|об|про|как|на|для)(?!\w)", re.I,
+)
 APP_PREFIXES = (
     "Помоги придумать и спланировать сайт. Сначала уточни цель и аудиторию:",
     "Помоги продумать веб-сайт под мою задачу. Сначала задай один вопрос:",
@@ -51,6 +68,9 @@ def site_request(text, from_app=False):
             if text.casefold().startswith(prefix.casefold()):
                 return text[len(prefix):].strip()
     if SITE_COMMAND.match(text):
+        return text
+    target = SITE_TARGET_COMMAND.match(text)
+    if target and not _TARGET_OTHER_TASK.search(target.group("target")):
         return text
     return None
 
